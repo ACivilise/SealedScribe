@@ -7,6 +7,12 @@ src/lib/releaseNotes.test.ts fait échouer les tests s'il dérive ou si la derni
 pas à package.json, src-tauri/tauri.conf.json et src-tauri/Cargo.toml.
 -->
 
+## 0.6.1 — 2026-12-03 — Maintenance
+
+### Corrections
+- **Composants internes mis à jour.** Deux failles de sécurité signalées dans des bibliothèques
+  utilisées par l’application sont corrigées.
+
 ## 0.6.0 — 2026-11-25 — Microsoft Store
 
 ### Nouveautés
