@@ -7,6 +7,12 @@ src/lib/releaseNotes.test.ts fait échouer les tests s'il dérive ou si la derni
 pas à package.json, src-tauri/tauri.conf.json et src-tauri/Cargo.toml.
 -->
 
+## 0.6.2 — 2026-12-03 — Maintenance
+
+### Corrections
+- **Mise à jour automatique plus sûre.** Le module de mise à jour n’embarque plus le composant de
+  décompression d’archives touché par quatre failles de sécurité : il n’en avait pas besoin.
+
 ## 0.6.1 — 2026-12-03 — Maintenance
 
 ### Corrections
