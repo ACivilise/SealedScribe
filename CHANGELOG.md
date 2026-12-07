@@ -7,6 +7,14 @@ src/lib/releaseNotes.test.ts fait échouer les tests s'il dérive ou si la derni
 pas à package.json, src-tauri/tauri.conf.json et src-tauri/Cargo.toml.
 -->
 
+## 0.6.4 — 2026-12-07 — Version Microsoft Store
+
+### Corrections
+- **Transcription locale dans la version Store.** Installée depuis le Microsoft Store sur un PC
+  où elle n’avait jamais été installée autrement, l’app ne trouvait pas le modèle de transcription
+  au démarrage ; la transcription locale et la séparation des intervenants y fonctionnent
+  de nouveau.
+
 ## 0.6.3 — 2026-12-07 — Version Microsoft Store
 
 ### Améliorations
