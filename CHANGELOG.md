@@ -7,6 +7,21 @@ src/lib/releaseNotes.test.ts fait échouer les tests s'il dérive ou si la derni
 pas à package.json, src-tauri/tauri.conf.json et src-tauri/Cargo.toml.
 -->
 
+## 0.6.3 — 2026-12-07 — Version Microsoft Store
+
+### Améliorations
+- **Tour guidé plus simple.** À l’étape « Enregistrer vos réglages », le bouton
+  « Enregistrer » des Paramètres valide même si rien n’a changé : plus besoin de passer
+  par « Annuler ».
+
+### Corrections
+- **Transcription locale dans la version Store.** Installée depuis le Microsoft Store, l’app
+  s’arrêtait au chargement du modèle (code `0xc0000135`) sur les PC où elle n’avait jamais été
+  installée autrement ; la transcription locale et la séparation des intervenants y fonctionnent
+  de nouveau.
+- **Messages d’erreur plus utiles.** Quand la transcription locale ne démarre pas, le message donne
+  l’emplacement réel du journal et nomme le fichier manquant.
+
 ## 0.6.2 — 2026-12-03 — Maintenance
 
 ### Corrections
