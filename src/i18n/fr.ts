@@ -62,7 +62,7 @@ export const fr: Record<MessageKey, string> = {
   'tour.summaryTitle': 'Résumé IA (facultatif)',
   'tour.summaryBody': 'Choisissez qui rédige les résumés des réunions. Vous pourrez le faire plus tard : la transcription fonctionne sans.',
   'tour.saveSettingsTitle': 'Enregistrer vos réglages',
-  'tour.saveSettingsBody': 'Cliquez sur « Enregistrer » pour garder vos choix, ou sur « Annuler » si vous n’avez rien changé. Les Paramètres restent accessibles par la roue dentée de l’en-tête.',
+  'tour.saveSettingsBody': 'Cliquez sur « Enregistrer » pour valider vos choix, même si vous n’avez rien changé. Les Paramètres restent accessibles par la roue dentée de l’en-tête.',
   'tour.meetingLanguageTitle': 'Langue de la réunion',
   'tour.meetingLanguageBody': 'La langue parlée pendant la réunion : elle guide la transcription.',
   'tour.devicesTitle': 'Micro et sortie audio',

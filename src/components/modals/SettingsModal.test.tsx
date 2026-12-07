@@ -242,6 +242,19 @@ describe('SettingsModal — habillage', () => {
     expect(document.documentElement.dataset.skin).toBe('cassette');
     expect(onClose).toHaveBeenCalled();
   });
+
+  it('laisse enregistrer sans rien changer (tour guidé) : ferme sans rien réécrire', async () => {
+    mockBackend(prefs(), async () => []);
+    const onClose = vi.fn();
+    render(<SettingsModal onClose={onClose} />);
+
+    const save = await screen.findByRole('button', { name: 'Save' });
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.click(save);
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(invoke).not.toHaveBeenCalledWith('save_preferences', expect.anything());
+  });
 });
 
 describe('SettingsModal — version Microsoft Store', () => {

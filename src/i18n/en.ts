@@ -60,7 +60,7 @@ export const en = {
   'tour.summaryTitle': 'AI summary (optional)',
   'tour.summaryBody': 'Choose who writes the meeting summaries. You can do this later: transcription works without it.',
   'tour.saveSettingsTitle': 'Save your settings',
-  'tour.saveSettingsBody': 'Click Save to keep your choices, or Cancel if you changed nothing. Settings stay one click away, with the gear icon in the header.',
+  'tour.saveSettingsBody': 'Click Save to confirm your choices, even if you changed nothing. Settings stay one click away, with the gear icon in the header.',
   'tour.meetingLanguageTitle': 'Meeting language',
   'tour.meetingLanguageBody': 'The language spoken in the meeting: it guides the transcription.',
   'tour.devicesTitle': 'Microphone and audio output',

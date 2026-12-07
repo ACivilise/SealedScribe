@@ -245,15 +245,6 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
   const hasMistralInput = mistralKey.trim() !== '';
   const prefsChanged = JSON.stringify(preferences) !== JSON.stringify(savedPreferences);
   const startupChanged = launchAtStartup !== savedLaunchAtStartup;
-  const isDirty =
-    prefsChanged ||
-    startupChanged ||
-    hasSpeechInput ||
-    hasAiInput ||
-    hasMistralInput ||
-    theme !== initialTheme.current ||
-    skin !== initialSkin.current ||
-    localePreference !== initialLocale.current;
   // Connexion activée : les deux IDs doivent être valides avant d'enregistrer.
   const authEnabled = preferences?.auth_enabled ?? false;
   const clientIdInvalid = authEnabled && !isValidClientId(preferences?.azure_ad_client_id ?? '');
@@ -1213,7 +1204,7 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
             <Button
               variant="record"
               onClick={handleSave}
-              disabled={isSaving || !isDirty || !preferences || clientIdInvalid || tenantIdInvalid}
+              disabled={isSaving || !preferences || clientIdInvalid || tenantIdInvalid}
             >
               {isSaving ? t('settings.saving') : t('settings.save')}
             </Button>
