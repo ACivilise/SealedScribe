@@ -492,12 +492,16 @@ impl LocalWhisperService {
     }
 
     /// Outil de séparation des intervenants, s'il est installé.
+    /// Chemins réels (voir `real_path`) : l'outil et sa DLL chargent l'ONNX Runtime posé à côté.
     pub fn diarization_tools(&self) -> Option<DiarizationTools> {
-        DIARIZATION_FILES.iter().all(|f| self.is_present(f)).then(|| DiarizationTools {
-            exe: self.diarization_dir().join(DIARIZATION_EXE),
-            segmentation_model: self.target_path(&SEGMENTATION_MODEL),
-            embedding_model: self.target_path(&EMBEDDING_MODEL),
-            embedding_lib: self.diarization_dir().join(EMBEDDING_LIB),
+        DIARIZATION_FILES.iter().all(|f| self.is_present(f)).then(|| {
+            let dir = real_path(&self.diarization_dir());
+            DiarizationTools {
+                exe: dir.join(DIARIZATION_EXE),
+                segmentation_model: real_path(&self.target_path(&SEGMENTATION_MODEL)),
+                embedding_model: real_path(&self.target_path(&EMBEDDING_MODEL)),
+                embedding_lib: dir.join(EMBEDDING_LIB),
+            }
         })
     }
 
@@ -680,7 +684,16 @@ impl LocalWhisperService {
                 let (len, partial_hasher) = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, Sha256)> {
                     let mut hasher = Sha256::new();
                     let mut reader = std::fs::File::open(&part_path)?;
-                    let len = std::io::copy(&mut reader, &mut hasher)?;
+                    let mut buffer = vec![0u8; 1 << 20];
+                    let mut len = 0u64;
+                    loop {
+                        let read = std::io::Read::read(&mut reader, &mut buffer)?;
+                        if read == 0 {
+                            break;
+                        }
+                        hasher.update(&buffer[..read]);
+                        len += read as u64;
+                    }
                     Ok((len, hasher))
                 })
                 .await
@@ -733,7 +746,7 @@ impl LocalWhisperService {
         drop(out);
         on_bytes(downloaded);
 
-        let digest = format!("{:x}", hasher.finalize());
+        let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if downloaded != file.size || digest != file.sha256 {
             let _ = tokio::fs::remove_file(&part).await;
             return Err(local_error(format!(
@@ -809,7 +822,9 @@ impl LocalWhisperService {
         let FileKind::ServerZip { dir, .. } = server_for(device).kind else {
             unreachable!("server_for renvoie toujours un build du serveur")
         };
-        let server_dir = self.server_dir(dir);
+        // Chemin réel : dans le paquet du Store, lancé depuis le chemin redirigé de
+        // `%LOCALAPPDATA%`, whisper-server ne trouve pas les DLL posées à côté de lui.
+        let server_dir = real_path(&self.server_dir(dir));
         let port = free_port()?;
         let log_path = self.inner.root.join("whisper-server.log");
         let log = std::fs::File::create(&log_path)?;
@@ -856,6 +871,13 @@ impl LocalWhisperService {
                 return Err(cancelled());
             }
             if let Ok(Some(exit)) = child.try_wait() {
+                if exit.code() == Some(STATUS_DLL_NOT_FOUND) {
+                    let system_dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                        .join("System32");
+                    let message = missing_dll_message(&server_dir, &system_dir);
+                    log::error!("[LocalWhisper] {message}");
+                    return Err(local_error(message));
+                }
                 return Err(local_error(format!(
                     "whisper-server s'est arrêté au chargement ({exit}). {}",
                     log_tail(&log_path)
@@ -895,7 +917,7 @@ impl LocalWhisperService {
         let used = observed_device(&std::fs::read_to_string(&log_path).unwrap_or_default());
         log::info!("[LocalWhisper] modèle prêt en {load_secs:.1} s ({used:?})");
         if used != device {
-            log::warn!("[LocalWhisper] carte graphique prévue mais non utilisée : voir {}", log_path.display());
+            log::warn!("[LocalWhisper] carte graphique prévue mais non utilisée : voir {}", real_path(&log_path).display());
         }
         // Sert d'estimation au prochain chargement (barre de progression de l'UI).
         if let Err(e) = std::fs::write(self.load_time_path(model_id), format!("{load_secs:.2}")) {
@@ -1278,7 +1300,66 @@ fn log_tail(path: &Path) -> String {
     let content = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = content.lines().rev().take(5).collect();
     let tail: Vec<&str> = lines.into_iter().rev().collect();
-    format!("Fin du journal {} : {}", path.display(), tail.join(" | "))
+    let shown = real_path(path);
+    if tail.is_empty() {
+        return format!("Journal vide : {}", shown.display());
+    }
+    format!("Fin du journal {} : {}", shown.display(), tail.join(" | "))
+}
+
+/// Chemin réel d'un fichier ou d'un dossier existant, à montrer à l'utilisateur. Dans le paquet
+/// MSIX du Store, Windows range les écritures dans `%LOCALAPPDATA%` sous
+/// `Packages\<paquet>\LocalCache\Local` : le chemin vu par l'app n'existe pas pour l'Explorateur.
+fn real_path(path: &Path) -> PathBuf {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    let text = resolved.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        resolved
+    }
+}
+
+/// `STATUS_DLL_NOT_FOUND` : Windows n'a pas trouvé une DLL au démarrage du programme.
+const STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135_u32 as i32;
+/// DLL de whisper.cpp que charge `whisper-server.exe` au démarrage (builds CUDA et CPU).
+const SERVER_DLLS: [&str; 3] = ["whisper.dll", "ggml.dll", "ggml-base.dll"];
+/// DLL du Visual C++ Redistributable x64 dont dépend whisper.cpp.
+const VC_RUNTIME_DLLS: [&str; 4] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"];
+
+/// Explique un arrêt `STATUS_DLL_NOT_FOUND` de whisper-server : quelles DLL manquent et quoi faire.
+fn missing_dll_message(server_dir: &Path, system_dir: &Path) -> String {
+    let server_missing: Vec<&str> = SERVER_DLLS.into_iter().filter(|f| !server_dir.join(f).is_file()).collect();
+    let runtime_missing: Vec<&str> = VC_RUNTIME_DLLS.into_iter().filter(|f| !system_dir.join(f).is_file()).collect();
+    let dir = real_path(server_dir);
+
+    let mut message = String::from("whisper-server ne trouve pas une DLL au démarrage.");
+    if !server_missing.is_empty() {
+        message.push_str(&format!(
+            " Absentes de {} : {}. Un antivirus les a sans doute supprimées ou bloquées : \
+             supprimez le modèle puis réinstallez-le dans les Réglages.",
+            dir.display(),
+            server_missing.join(", ")
+        ));
+    }
+    if !runtime_missing.is_empty() {
+        message.push_str(&format!(
+            " Absentes de Windows : {}. Installez le Visual C++ Redistributable x64 : \
+             https://aka.ms/vs/17/release/vc_redist.x64.exe",
+            runtime_missing.join(", ")
+        ));
+    }
+    if server_missing.is_empty() && runtime_missing.is_empty() {
+        message.push_str(&format!(
+            " Lancez {} d'un double-clic : Windows indiquera le nom de la DLL manquante.",
+            dir.join(SERVER_EXE).display()
+        ));
+    }
+    message
 }
 
 /// Extrait les .exe et .dll de l'archive whisper.cpp à plat dans `bin_dir`, vidé au préalable
@@ -1797,8 +1878,45 @@ mod tests {
         let tail = log_tail(&log);
         assert!(tail.ends_with("ligne4 | ligne5 | ligne6 | ligne7 | ligne8"), "{tail}");
         assert!(!tail.contains("ligne3"));
-        // Journal absent : message vide, sans panique.
-        assert!(log_tail(&dir.0.join("absent.log")).starts_with("Fin du journal"));
+        // Journal absent ou vide : on le dit, sans panique.
+        assert!(log_tail(&dir.0.join("absent.log")).starts_with("Journal vide"));
+        std::fs::write(dir.0.join("vide.log"), "").unwrap();
+        assert!(log_tail(&dir.0.join("vide.log")).starts_with("Journal vide"));
+    }
+
+    #[test]
+    fn real_path_drops_the_extended_prefix_and_keeps_unknown_paths() {
+        let dir = TempDir::new();
+        let log = dir.0.join("server.log");
+        std::fs::write(&log, "x").unwrap();
+        let shown = real_path(&log);
+        assert!(!shown.to_string_lossy().starts_with(r"\\?\"), "{}", shown.display());
+        assert!(shown.ends_with("server.log"));
+        let absent = dir.0.join("absent.log");
+        assert_eq!(real_path(&absent), absent);
+    }
+
+    #[test]
+    fn missing_dll_message_names_the_missing_files() {
+        let dir = TempDir::new();
+        let server = dir.0.join("bin");
+        let system = dir.0.join("System32");
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        for f in ["whisper.dll", "ggml.dll"] {
+            std::fs::write(server.join(f), b"dll").unwrap();
+        }
+        for f in ["msvcp140.dll", "vcruntime140.dll", "vcomp140.dll"] {
+            std::fs::write(system.join(f), b"dll").unwrap();
+        }
+        let message = missing_dll_message(&server, &system);
+        assert!(message.contains("ggml-base.dll") && message.contains("vcruntime140_1.dll"), "{message}");
+        assert!(!message.contains("whisper.dll,") && !message.contains("msvcp140"), "{message}");
+
+        std::fs::write(server.join("ggml-base.dll"), b"dll").unwrap();
+        std::fs::write(system.join("vcruntime140_1.dll"), b"dll").unwrap();
+        let message = missing_dll_message(&server, &system);
+        assert!(message.contains("double-clic"), "{message}");
     }
 
     // ------------------------------------------------------------------ extraction du serveur
