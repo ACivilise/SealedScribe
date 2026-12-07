@@ -178,7 +178,7 @@ async fn run(
         .arg(format!("--segmentation.num-threads={threads}"))
         .arg(format!("--embedding.num-threads={threads}"))
         .arg(clustering)
-        .arg(wav);
+        .arg(super::local_whisper::real_path(wav));
     let stdout = run_tool(command, None, "sherpa-onnx", cancel, on_progress).await?;
     Ok(parse_turns(&stdout))
 }

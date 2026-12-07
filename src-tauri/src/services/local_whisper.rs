@@ -822,8 +822,9 @@ impl LocalWhisperService {
         let FileKind::ServerZip { dir, .. } = server_for(device).kind else {
             unreachable!("server_for renvoie toujours un build du serveur")
         };
-        // Chemin réel : dans le paquet du Store, lancé depuis le chemin redirigé de
-        // `%LOCALAPPDATA%`, whisper-server ne trouve pas les DLL posées à côté de lui.
+        // Chemins réels : dans le paquet du Store, whisper-server tourne hors du contexte du
+        // paquet et ne voit pas les fichiers redirigés de `%LOCALAPPDATA%` (ni ses DLL, ni les
+        // modèles) par le chemin qu'utilise l'app.
         let server_dir = real_path(&self.server_dir(dir));
         let port = free_port()?;
         let log_path = self.inner.root.join("whisper-server.log");
@@ -833,13 +834,13 @@ impl LocalWhisperService {
         command
             .current_dir(&server_dir)
             .arg("-m")
-            .arg(self.target_path(&model.file))
+            .arg(real_path(&self.target_path(&model.file)))
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .args(compute_args(device, self.hardware()))
             .args(["-l", "fr", "-fa", "-sns"])
             .arg("--vad")
             .arg("-vm")
-            .arg(self.target_path(&VAD_MODEL))
+            .arg(real_path(&self.target_path(&VAD_MODEL)))
             .stdin(std::process::Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -1310,7 +1311,7 @@ fn log_tail(path: &Path) -> String {
 /// Chemin réel d'un fichier ou d'un dossier existant, à montrer à l'utilisateur. Dans le paquet
 /// MSIX du Store, Windows range les écritures dans `%LOCALAPPDATA%` sous
 /// `Packages\<paquet>\LocalCache\Local` : le chemin vu par l'app n'existe pas pour l'Explorateur.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return path.to_path_buf();
     };
