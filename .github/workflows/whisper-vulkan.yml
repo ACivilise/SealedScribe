@@ -1,0 +1,157 @@
+# Build Vulkan de whisper.cpp pour la transcription locale sur les cartes AMD et Intel.
+#
+# whisper.cpp ne publie pas de build Vulkan pour Windows x64 (seulement CPU, BLAS et CUDA) : on le
+# compile ici depuis le tag officiel, avec les mêmes options que ses builds Windows (DLL du CPU
+# choisies au lancement), plus GGML_VULKAN. À l'exécution, Vulkan vient du pilote graphique
+# (vulkan-1.dll) : rien à installer chez l'utilisateur.
+#
+# Lancement manuel uniquement (Actions > whisper.cpp Vulkan > Run workflow) :
+# - sans « publish » : le zip reste dans les artefacts du run (pour l'essayer) ;
+# - avec « publish » : GitHub Release `whisper-vulkan-vX.Y.Z`, jamais marquée « latest » (la mise à
+#   jour automatique lit latest.json dans la release « latest ») et dont le tag ne commence pas par
+#   « v » (il lancerait release.yml). Taille et SHA-256 du zip sont à reporter dans
+#   `VULKAN_SERVER` (src-tauri/src/services/local_whisper.rs).
+# Une attestation de provenance GitHub relie le zip à ce run : `gh attestation verify <zip> -R ACivilise/SealedScribe`.
+
+name: whisper.cpp Vulkan
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_version:
+        description: Version de whisper.cpp (sans le « v »), la même que les builds CUDA et CPU de l'app
+        required: true
+        default: 1.9.2
+      publish:
+        description: Publier le zip dans une GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # publication de la release
+  id-token: write # attestation de provenance
+  attestations: write
+
+concurrency:
+  group: whisper-vulkan-${{ inputs.whisper_version }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      WHISPER_VERSION: ${{ inputs.whisper_version }}
+      VULKAN_VERSION: 1.4.357.0
+      ZIP: whisper-vulkan-${{ inputs.whisper_version }}-bin-x64.zip
+
+    steps:
+      - name: Vérifier la version demandée
+        shell: bash
+        run: |
+          if ! [[ "$WHISPER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version invalide : $WHISPER_VERSION (attendu : X.Y.Z)"
+            exit 1
+          fi
+
+      - name: Récupérer whisper.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: v${{ inputs.whisper_version }}
+          path: whisper.cpp
+          persist-credentials: false
+
+      - name: Installer le SDK Vulkan
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\bin"
+
+      - name: Configurer
+        shell: bash
+        run: >
+          cmake -S whisper.cpp -B build -A x64
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_SHARED_LIBS=ON
+          -DGGML_NATIVE=OFF
+          -DGGML_BACKEND_DL=ON
+          -DGGML_CPU_ALL_VARIANTS=ON
+          -DGGML_VULKAN=ON
+          -DWHISPER_SDL2=OFF
+          -DWHISPER_BUILD_TESTS=OFF
+
+      - name: Compiler
+        shell: bash
+        run: cmake --build build --config Release --parallel
+
+      - name: Vérifier que whisper-server démarre
+        shell: bash
+        run: |
+          ls -la build/bin/Release
+          test -f build/bin/Release/ggml-vulkan.dll
+          build/bin/Release/whisper-server.exe --help > /dev/null
+
+      - name: Fabriquer le zip
+        id: zip
+        shell: bash
+        run: |
+          mkdir pack
+          cp build/bin/Release/whisper-server.exe build/bin/Release/*.dll pack/
+          cp whisper.cpp/LICENSE pack/LICENSE-whisper.cpp.txt
+          COMMIT=$(git -C whisper.cpp rev-parse HEAD)
+          printf 'whisper.cpp v%s (commit %s), GGML_VULKAN=ON, SDK Vulkan %s\nBuild : %s/%s/actions/runs/%s\n' \
+            "$WHISPER_VERSION" "$COMMIT" "$VULKAN_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > pack/BUILD.txt
+          (cd pack && 7z a -tzip "../$ZIP" ./* > /dev/null)
+          SIZE=$(stat -c %s "$ZIP")
+          SHA=$(sha256sum "$ZIP" | cut -d' ' -f1)
+          echo "$SHA  $ZIP" > "$ZIP.sha256"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $ZIP"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| whisper.cpp | v$WHISPER_VERSION (\`$COMMIT\`) |"
+            echo "| Taille | $SIZE octets |"
+            echo "| SHA-256 | \`$SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat pack/BUILD.txt
+          echo "size=$SIZE sha256=$SHA"
+
+      - name: Attester la provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.ZIP }}
+
+      - name: Garder le zip dans les artefacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ZIP }}
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
+          if-no-files-found: error
+
+      - name: Publier la release
+        if: ${{ inputs.publish }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.zip.outputs.commit }}
+        run: |
+          TAG="whisper-vulkan-v$WHISPER_VERSION"
+          NOTES="Build Vulkan de whisper.cpp v$WHISPER_VERSION (commit $COMMIT), compilé depuis le code officiel par ce dépôt, pour la transcription locale de SealedScribe sur les cartes AMD et Intel. Ce n'est pas une version de SealedScribe.
+
+          Provenance : \`gh attestation verify $ZIP -R $GITHUB_REPOSITORY\`
+          Build : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::La release $TAG existe déjà : supprimez-la d'abord pour la refaire."
+            exit 1
+          fi
+          gh release create "$TAG" "$ZIP" "$ZIP.sha256" \
+            --target "$GITHUB_SHA" --latest=false \
+            --title "whisper.cpp v$WHISPER_VERSION (Vulkan)" --notes "$NOTES"
