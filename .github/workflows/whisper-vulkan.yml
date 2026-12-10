@@ -148,10 +148,10 @@ jobs:
 
           Provenance : \`gh attestation verify $ZIP -R $GITHUB_REPOSITORY\`
           Build : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if gh release view "$TAG" > /dev/null 2>&1; then
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "::error::La release $TAG existe déjà : supprimez-la d'abord pour la refaire."
             exit 1
           fi
-          gh release create "$TAG" "$ZIP" "$ZIP.sha256" \
+          gh release create "$TAG" "$ZIP" "$ZIP.sha256" -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --latest=false \
             --title "whisper.cpp v$WHISPER_VERSION (Vulkan)" --notes "$NOTES"
