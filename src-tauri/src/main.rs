@@ -10,6 +10,7 @@ mod tray;
 mod updates;
 
 use services::{AudioRecordingService, StorageService, TranscriptionService, SummaryService, DiarizationService, ExportService, JobManager, LocalWhisperService};
+use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 
 /// Argument passé par l'autostart Windows : la fenêtre reste masquée au lancement.
@@ -83,8 +84,10 @@ fn main() {
             // Lancement automatique : fenêtre masquée, seule l'icône tray est visible.
             // Aucun flux audio n'est ouvert ici : l'enregistrement reste une action explicite.
             // Installeur : clé Run avec `--minimized` ; Store : tâche de démarrage, sans argument.
-            if std::env::args().any(|arg| arg == START_MINIMIZED_ARG)
-                || distribution::launched_by_startup_task()
+            // Sans icône (bureau Linux sans zone de notification), la fenêtre reste visible.
+            if (std::env::args().any(|arg| arg == START_MINIMIZED_ARG)
+                || distribution::launched_by_startup_task())
+                && tray::is_available(app.handle())
             {
                 tray::hide_main_window(app.handle());
             }
@@ -92,10 +95,15 @@ fn main() {
         })
         .on_window_event(|window, event| {
             // La croix ferme la fenêtre dans le tray ; seul « Quitter » ferme l'application.
+            // Sans icône, la croix quitte (proprement : WAV finalisé, serveur whisper arrêté).
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == tray::MAIN_WINDOW_LABEL {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if tray::is_available(window.app_handle()) {
+                        let _ = window.hide();
+                    } else {
+                        tray::quit_app(window.app_handle());
+                    }
                 }
             }
         })

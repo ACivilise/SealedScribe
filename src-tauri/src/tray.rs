@@ -4,6 +4,10 @@
 //! Le tray ne démarre jamais l'enregistrement lui-même : l'entrée
 //! « Démarrer / Arrêter l'enregistrement » émet `tray-toggle-recording`,
 //! que le frontend traite avec le même handler que son propre bouton.
+//!
+//! L'icône est facultative : un bureau Linux sans zone de notification (GNOME sans l'extension
+//! AppIndicator) la refuse. L'app tourne alors sans elle, fenêtre toujours visible (voir
+//! `is_available`).
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -28,7 +32,8 @@ pub struct TrayState {
     toggle_item: MenuItem<tauri::DynRuntime>,
 }
 
-/// Crée l'icône tray et la range dans le state de l'application.
+/// Crée l'icône tray et la range dans le state de l'application. Sans zone de notification,
+/// l'app continue sans icône.
 pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, ITEM_SHOW, "Afficher SealedScribe", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, ITEM_TOGGLE, LABEL_START, true, None::<&str>)?;
@@ -64,7 +69,14 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         })
-        .build(app)?;
+        .build(app);
+    let tray = match tray {
+        Ok(tray) => tray,
+        Err(e) => {
+            log::warn!("Icône de la zone de notification indisponible, l'app continue sans : {e}");
+            return Ok(());
+        }
+    };
 
     app.manage(TrayState {
         tray,
@@ -72,6 +84,11 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     });
 
     Ok(())
+}
+
+/// L'icône existe : la fenêtre peut être masquée sans perdre l'accès à l'app.
+pub fn is_available(app: &AppHandle) -> bool {
+    app.try_state::<TrayState>().is_some()
 }
 
 /// Met à jour le libellé du menu et le tooltip selon l'état d'enregistrement.

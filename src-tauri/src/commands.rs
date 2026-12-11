@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Emitter, Result as TauriResult, State};
+use tauri::{AppHandle, Emitter, Manager, Result as TauriResult, State};
 use tauri_plugin_autostart::ManagerExt;
 use crate::error::AppResult;
 use crate::models::{MeetingSession, UserPreferences, TranscriptionResult, TranscriptionSegment, SummaryResult, DiarizationResult, SpeakerMapping};
@@ -698,10 +698,13 @@ pub fn abort_shutdown() -> TauriResult<()> {
 // Tray and startup commands
 // ============================================================================
 
-/// Met à jour le libellé et le tooltip du tray selon l'état d'enregistrement.
+/// Met à jour le libellé et le tooltip du tray selon l'état d'enregistrement (rien sans icône).
 #[tauri::command]
-pub fn set_tray_recording(recording: bool, tray_state: State<'_, TrayState>) -> TauriResult<()> {
-    tray::set_recording_state(&tray_state, recording)
+pub fn set_tray_recording(recording: bool, app_handle: AppHandle) -> TauriResult<()> {
+    match app_handle.try_state::<TrayState>() {
+        Some(tray_state) => tray::set_recording_state(&tray_state, recording),
+        None => Ok(()),
+    }
 }
 
 /// Affiche la fenêtre principale. Sert quand le tray demande un enregistrement alors que
