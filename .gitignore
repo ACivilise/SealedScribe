@@ -78,6 +78,8 @@ coverage/
 src-tauri/icons/*
 !src-tauri/icons/*.png
 !src-tauri/icons/*.ico
+# Icône macOS (bundle .app)
+!src-tauri/icons/*.icns
 
 # Private files
 *.pem
