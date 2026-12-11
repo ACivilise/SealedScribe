@@ -2,8 +2,9 @@
 
 [English](README.md) · **Français**
 
-Application de bureau Windows pour enregistrer ses réunions, les transcrire sur le PC ou avec Azure,
-savoir qui a dit quoi et en tirer un résumé par l’IA.
+Application de bureau pour Windows, Linux et macOS qui enregistre ses réunions, les transcrit sur le PC
+ou avec Azure, indique qui a dit quoi et en tire un résumé par l’IA. Les versions Linux et macOS sont
+récentes et moins éprouvées que celle de Windows.
 
 > [!WARNING]
 > **SealedScribe est fourni « en l’état », sans aucune garantie, et l’auteur décline toute responsabilité
@@ -21,8 +22,10 @@ Interface React + Tailwind, backend Rust, le tout assemblé par Tauri 3 (version
 
 - **Enregistrement** du micro, du son du PC ou des deux à la fois, depuis la fenêtre ou depuis l’icône de
   la zone de notification. Arrêt automatique après 5 minutes de silence ou à la mise en veille.
-- **Transcription locale** avec whisper.cpp, sur la carte graphique NVIDIA (CUDA) ou sur le processeur,
-  avec un modèle choisi selon le matériel. L’audio ne quitte pas le PC. **Transcription Azure Speech** ou
+- **Transcription locale** avec whisper.cpp, sur la carte graphique (CUDA pour NVIDIA sous Windows,
+  Vulkan pour les cartes AMD et Intel et sous Linux, Metal sur puce Apple) ou sur le processeur, avec un
+  modèle choisi selon le matériel. Tout modèle Whisper au format ggml peut aussi être ajouté depuis son
+  lien Hugging Face. L’audio ne quitte pas le PC. **Transcription Azure Speech** ou
   **Mistral AI (Voxtral)** en alternative.
 - **Qui parle.** Dans un enregistrement combiné, chaque passage est attribué à « Moi » ou « Autres » ; la
   séparation des intervenants (sherpa-onnx) distingue chaque participant distant. Les noms se modifient
@@ -38,7 +41,7 @@ Interface React + Tailwind, backend Rust, le tout assemblé par Tauri 3 (version
 - **Traitements en arrière-plan** : une transcription continue fenêtre fermée, reprend après une
   interruption, garde le PC éveillé et peut l’éteindre à la fin.
 - Interface en français ou en anglais, neuf habillages (Cassette, Classique, Terminal, Journal, Glacier,
-  Ardoise, Néon, Pirate, Monochrome) en thème clair ou sombre, lancement au démarrage de Windows,
+  Ardoise, Néon, Pirate, Monochrome) en thème clair ou sombre, lancement à l’ouverture de session,
   connexion Microsoft facultative.
 
 Le détail de chaque version est dans le [CHANGELOG](CHANGELOG.md), aussi affiché dans l’application
@@ -56,13 +59,39 @@ nouvelle version, et n’installe qu’une mise à jour signée avec la clé de 
 Prérequis :
 
 - Windows 10 ou 11, 64 bits, avec le runtime WebView2 (inclus dans Windows 11) ;
-- pour la transcription locale sur carte graphique : une carte NVIDIA avec un pilote 527 ou plus récent.
-  Sans elle, la transcription locale utilise le processeur, plus lentement ;
+- pour la transcription locale sur carte graphique : une carte NVIDIA avec un pilote 527 ou plus récent,
+  ou une carte AMD ou Intel (Vulkan, fourni par le pilote graphique). Sans carte, la transcription locale
+  utilise le processeur, plus lentement ;
 - pour les fonctions Azure : vos propres ressources Azure Speech et Azure AI (Foundry) ;
 - pour Mistral AI : une clé API créée sur `console.mistral.ai` (une seule pour la transcription et le
   résumé) ;
 - pour le résumé sur le PC : Ollama (ou LM Studio, llama-server) avec un modèle déjà installé,
   par exemple `ollama pull qwen3:4b`. SealedScribe ne télécharge pas ces modèles.
+
+### Linux
+
+`SealedScribe_X.Y.Z_amd64.AppImage` (mise à jour automatique, comme sous Windows) ou
+`SealedScribe_X.Y.Z_amd64.deb` (Debian, Ubuntu ; sans mise à jour automatique), dans les mêmes releases.
+Construit sur Ubuntu 22.04 : toute distribution x86-64 au moins aussi récente devrait convenir.
+
+- Le son du PC est capté par PulseAudio ou PipeWire (avec `pipewire-pulse`, installé par défaut sur les
+  distributions actuelles) : le « moniteur » de la sortie audio choisie.
+- Les clés sont rangées dans le trousseau de clés du système (Secret Service : GNOME Keyring, KWallet).
+- La transcription locale utilise la carte graphique par Vulkan (pilote propriétaire NVIDIA, Mesa pour
+  AMD et Intel), sinon le processeur.
+- Le maintien en éveil et l’extinction en fin de traitement passent par systemd (`systemd-inhibit`,
+  `shutdown`).
+
+### macOS (puces Apple)
+
+`SealedScribe_X.Y.Z_aarch64.dmg`, dans les mêmes releases ; macOS 13.3 ou plus récent, macOS 14.6 ou plus
+récent pour enregistrer le son des autres participants. Les Mac Intel ne sont pas pris en charge.
+
+L’application n’est ni signée par un certificat Apple ni notarisée (il faut un compte développeur Apple
+payant) : au premier lancement, macOS refuse de l’ouvrir. Ouvrez-la quand même depuis Réglages Système >
+Confidentialité et sécurité (« Ouvrir quand même »), une seule fois. macOS demande ensuite l’accès au
+micro et à l’enregistrement audio du système. La transcription locale utilise les cœurs graphiques de la
+puce (Metal).
 
 ## Politique de signature du code (Code signing policy)
 
@@ -93,8 +122,8 @@ Tout se règle dans la fenêtre **Paramètres**, et rien n’est obligatoire pou
 | Transcription | Moteur (modèle local, Azure Speech ou Mistral AI) ; en local : choix du modèle et installation du moteur ; avec Azure Speech : clé et région ; avec Mistral : clé et modèle Voxtral ; séparation des intervenants |
 | Résumé IA | Moteur (Azure AI, Mistral AI, Ollama ou serveur local compatible OpenAI) ; pour Azure : point de terminaison, nom du déploiement et clé ; pour Mistral : clé et modèle ; en local : adresse du serveur et modèle |
 
-- **Les clés Azure et Mistral** sont stockées dans le Gestionnaire d’identifiants Windows et lues
-  uniquement par le backend Rust ; elles ne sont jamais compilées dans l’interface. La clé Mistral sert à
+- **Les clés Azure et Mistral** sont stockées dans le Gestionnaire d’identifiants Windows (le trousseau
+  du système sous Linux et macOS) et lues uniquement par le backend Rust ; elles ne sont jamais compilées dans l’interface. La clé Mistral sert à
   la fois à la transcription et au résumé.
 - **Mistral AI** est appelé en direct (`https://api.mistral.ai/v1`). Transcription : `voxtral-mini-latest`
   par défaut, audio envoyé par parties d’environ 10 minutes (progression, reprise et arrêt après la
@@ -128,7 +157,7 @@ Tout se règle dans la fenêtre **Paramètres**, et rien n’est obligatoire pou
 | Réunions, transcriptions, résumés, étiquettes, prompts, lexiques | Stockage du navigateur intégré : `%LOCALAPPDATA%\com.meetscribe.app\EBWebView` |
 | Préférences | `%APPDATA%\meetscribe\preferences.json` |
 | Moteur de transcription locale et modèles | `%LOCALAPPDATA%\MeetScribe\whisper` |
-| Clés Azure et Mistral | Gestionnaire d’identifiants Windows |
+| Clés Azure et Mistral | Gestionnaire d’identifiants Windows (Linux : trousseau Secret Service ; macOS : Trousseau) |
 
 **Hors du PC**, selon les réglages :
 

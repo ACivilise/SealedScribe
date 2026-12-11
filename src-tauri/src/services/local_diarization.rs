@@ -171,6 +171,10 @@ async fn run(
     let mut command = Command::new(&tools.exe);
     if let Some(dir) = tools.exe.parent() {
         command.current_dir(dir);
+        // macOS : ONNX Runtime est posé à côté de l'outil, hors du dossier `lib/` que vise son
+        // chemin de recherche d'origine (Linux le trouve par le RPATH `$ORIGIN`).
+        #[cfg(target_os = "macos")]
+        command.env("DYLD_LIBRARY_PATH", dir);
     }
     command
         .arg(format!("--segmentation.pyannote-model={}", tools.segmentation_model.display()))

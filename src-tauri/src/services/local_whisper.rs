@@ -1,19 +1,23 @@
-//! Transcription locale avec whisper.cpp (`whisper-server.exe`).
+//! Transcription locale avec whisper.cpp (`whisper-server`).
 //!
-//! - Le modèle tourne sur la carte NVIDIA s'il y tient (build CUDA), sinon sur une carte AMD ou
-//!   Intel, dédiée ou intégrée (build Vulkan), sinon sur le processeur (build CPU) : voir
+//! - Windows : le modèle tourne sur la carte NVIDIA s'il y tient (build CUDA), sinon sur une carte
+//!   AMD ou Intel, dédiée ou intégrée (build Vulkan), sinon sur le processeur (build CPU) : voir
 //!   `hardware::HardwareProfile::place`.
+//! - Linux : un seul build, qui prend la carte par Vulkan (NVIDIA, AMD, Intel) et sinon le
+//!   processeur. macOS : un seul build, Metal sur puce Apple, sinon le processeur.
 //! - Les fichiers (programme, modèle, VAD) sont téléchargés à la demande depuis les Réglages.
 //! - Rien n'est chargé au lancement de SealedScribe : le serveur démarre à la première
 //!   transcription locale et s'arrête après `IDLE_UNLOAD` sans usage.
-//! - Le serveur est un processus séparé, en priorité basse et rattaché à un Job Object
-//!   Windows : il ne peut ni bloquer la capture audio, ni survivre à SealedScribe.
+//! - Le serveur est un processus séparé, en priorité basse et, sous Windows, rattaché à un Job
+//!   Object : il ne peut ni bloquer la capture audio, ni survivre à SealedScribe.
 
 use crate::error::{AppError, AppResult};
 use crate::models::{TranscriptionResult, TranscriptionSegment};
 use crate::services::audio_prep::{self, TARGET_RATE};
 use crate::services::checkpoint::{Checkpoint, ChunkResult};
 use crate::services::hardware::{Backend, Device, Fit, HardwareProfile, Placement};
+#[cfg(test)]
+use crate::services::hardware::NVIDIA_BACKEND;
 use crate::services::hf_models::{self, CustomModel};
 use crate::services::transcription::{TranscriptionProgressEvent, CANCELLED_MESSAGE, STOPPED_MESSAGE};
 use futures::StreamExt;
@@ -45,12 +49,12 @@ const GPU_THREADS: usize = 4;
 const LOAD_ESTIMATE_BASE_SECS: f64 = 3.0;
 const LOAD_ESTIMATE_BYTES_PER_SEC: f64 = 250_000_000.0;
 
-const SERVER_EXE: &str = "whisper-server.exe";
+const SERVER_EXE: &str = if cfg!(windows) { "whisper-server.exe" } else { "whisper-server" };
 const MB: u64 = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileKind {
-    /// Archive dont on extrait les .exe et .dll dans `<racine>\<dir>`. `marker` est écrit
+    /// Archive dont on extrait le programme et ses bibliothèques dans `<racine>/<dir>`. `marker` est écrit
     /// après une extraction complète et change avec la version.
     ServerZip { dir: &'static str, marker: &'static str },
     /// Archive sherpa-onnx (.tar.bz2) dont on extrait l'outil de séparation dans `diarization\`.
@@ -62,9 +66,42 @@ enum FileKind {
 /// Composant « séparation des intervenants » (sherpa-onnx, CPU) : installé et supprimé
 /// depuis les Paramètres comme un modèle, sous cet identifiant.
 pub const DIARIZATION_ID: &str = "diarization";
-const DIARIZATION_EXE: &str = "sherpa-onnx-offline-speaker-diarization.exe";
+const DIARIZATION_EXE: &str = if cfg!(windows) {
+    "sherpa-onnx-offline-speaker-diarization.exe"
+} else {
+    "sherpa-onnx-offline-speaker-diarization"
+};
 /// API C de sherpa-onnx (dossier `lib/` de l'archive) : empreintes vocales des tours de parole.
-const EMBEDDING_LIB: &str = "sherpa-onnx-c-api.dll";
+const EMBEDDING_LIB: &str = if cfg!(windows) {
+    "sherpa-onnx-c-api.dll"
+} else if cfg!(target_os = "macos") {
+    "libsherpa-onnx-c-api.dylib"
+} else {
+    "libsherpa-onnx-c-api.so"
+};
+
+/// Bibliothèque partagée du système (`.dll`, `.so` éventuellement suivi d'un numéro, `.dylib`),
+/// nom en minuscules.
+fn is_shared_library(lower: &str) -> bool {
+    if cfg!(windows) {
+        lower.ends_with(".dll")
+    } else if cfg!(target_os = "macos") {
+        lower.ends_with(".dylib")
+    } else {
+        lower.ends_with(".so") || lower.contains(".so.")
+    }
+}
+
+/// Rend un programme extrait exécutable (les archives ne gardent pas toujours ce droit).
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = path;
+    Ok(())
+}
 /// Change quand les fichiers extraits changent : l'outil est alors à réinstaller.
 const DIARIZATION_MARKER: &str = ".installed-sherpa-onnx-v2.0.1-md-capi";
 
@@ -80,6 +117,7 @@ struct RemoteFile {
 // whisper.cpp v1.9.2, build CUDA 12.4 (pilote NVIDIA ≥ 527 requis, ~670 Mo). Le build CUDA 11.8
 // n'embarque pas cuBLAS : ggml-cuda.dll ne s'y charge pas et whisper.cpp retombe sans le dire
 // sur le processeur. Les builds contiennent aussi les variantes CPU de ggml (choisies au lancement).
+#[cfg(windows)]
 const CUDA_SERVER: RemoteFile = RemoteFile {
     label: "whisper.cpp (CUDA)",
     file_name: "whisper-cublas-12.4.0-bin-x64.zip",
@@ -95,6 +133,7 @@ const CUDA_SERVER: RemoteFile = RemoteFile {
 // Même version, compilée avec Vulkan (~19 Mo) par `.github/workflows/whisper-vulkan.yml` :
 // whisper.cpp ne publie pas ce build pour Windows. Cartes AMD et Intel, dédiées ou intégrées ;
 // le pilote graphique fournit vulkan-1.dll.
+#[cfg(windows)]
 const VULKAN_SERVER: RemoteFile = RemoteFile {
     label: "whisper.cpp (Vulkan)",
     file_name: "whisper-vulkan-1.9.2-bin-x64.zip",
@@ -108,6 +147,7 @@ const VULKAN_SERVER: RemoteFile = RemoteFile {
 };
 
 // Même version, sans carte graphique (~8 Mo) : PC sans carte utilisable, ou modèle trop gros.
+#[cfg(windows)]
 const CPU_SERVER: RemoteFile = RemoteFile {
     label: "whisper.cpp (processeur)",
     file_name: "whisper-bin-x64.zip",
@@ -120,11 +160,55 @@ const CPU_SERVER: RemoteFile = RemoteFile {
     },
 };
 
+// Même version pour Linux x64, compilée par `.github/workflows/whisper-unix.yml` : Vulkan chargé
+// s'il est présent (NVIDIA, AMD, Intel), variantes CPU choisies au lancement.
+#[cfg(target_os = "linux")]
+const LINUX_SERVER: RemoteFile = RemoteFile {
+    label: "whisper.cpp (Linux)",
+    file_name: "whisper-linux-x64-1.9.2.zip",
+    url: "https://github.com/ACivilise/SealedScribe/releases/download/whisper-unix-v1.9.2/whisper-linux-x64-1.9.2.zip",
+    size: 22_904_160,
+    sha256: "a2dcf77b471d233dd64fa04ccc8e659a9af23b5dbada6e27875f29a1635bf0d9",
+    kind: FileKind::ServerZip {
+        dir: "bin",
+        marker: ".installed-v1.9.2-linux",
+    },
+};
+
+// Même version pour macOS sur puce Apple (Metal), même workflow.
+#[cfg(target_os = "macos")]
+const MACOS_SERVER: RemoteFile = RemoteFile {
+    label: "whisper.cpp (macOS)",
+    file_name: "whisper-macos-arm64-1.9.2.zip",
+    url: "https://github.com/ACivilise/SealedScribe/releases/download/whisper-unix-v1.9.2/whisper-macos-arm64-1.9.2.zip",
+    size: 1_333_583,
+    sha256: "5285380bb85cfbfa5b1016ad4214ad0f2de84006a5f781ac4f4de2685915f378",
+    kind: FileKind::ServerZip {
+        dir: "bin",
+        marker: ".installed-v1.9.2-macos",
+    },
+};
+
+/// Builds de whisper.cpp de ce système.
+#[cfg(windows)]
+const ALL_SERVERS: [&RemoteFile; 3] = [&CUDA_SERVER, &VULKAN_SERVER, &CPU_SERVER];
+#[cfg(target_os = "linux")]
+const ALL_SERVERS: [&RemoteFile; 1] = [&LINUX_SERVER];
+#[cfg(target_os = "macos")]
+const ALL_SERVERS: [&RemoteFile; 1] = [&MACOS_SERVER];
+
+/// Build qui exécute `backend`. Hors Windows, un seul build fait tout (`-ng` pour le processeur).
 fn server_for(backend: Backend) -> &'static RemoteFile {
-    match backend {
+    #[cfg(windows)]
+    return match backend {
         Backend::Cuda => &CUDA_SERVER,
-        Backend::Vulkan => &VULKAN_SERVER,
+        Backend::Vulkan | Backend::Metal => &VULKAN_SERVER,
         Backend::Cpu => &CPU_SERVER,
+    };
+    #[cfg(not(windows))]
+    {
+        let _ = backend;
+        ALL_SERVERS[0]
     }
 }
 
@@ -140,12 +224,35 @@ const VAD_MODEL: RemoteFile = RemoteFile {
 
 // sherpa-onnx v2.0.1, build Windows x64 partagée (runtime MSVC /MD, ~21 Mo). Seuls l'outil
 // de séparation, les DLL ONNX Runtime de `bin/` et l'API C de `lib/` sont extraits.
+#[cfg(windows)]
 const DIARIZATION_RELEASE: RemoteFile = RemoteFile {
     label: "sherpa-onnx",
     file_name: "sherpa-onnx-v2.0.1-win-x64-shared-MD-Release-no-tts.tar.bz2",
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-win-x64-shared-MD-Release-no-tts.tar.bz2",
     size: 20_962_760,
     sha256: "11fd6a50b97eed38b54fb16d8219f49b16aa7f6a8e43a042316469ef47652e82",
+    kind: FileKind::DiarizationArchive,
+};
+
+// Même version, builds Linux x64 et macOS arm64 partagées : l'outil, ONNX Runtime et l'API C,
+// tous dans `lib/` sauf l'outil (RPATH `$ORIGIN` : ils se trouvent une fois posés côte à côte).
+#[cfg(target_os = "linux")]
+const DIARIZATION_RELEASE: RemoteFile = RemoteFile {
+    label: "sherpa-onnx",
+    file_name: "sherpa-onnx-v2.0.1-linux-x64-shared-no-tts.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-linux-x64-shared-no-tts.tar.bz2",
+    size: 25_289_904,
+    sha256: "b3b095f619059d54914027ff38f8a0a132ea3bbc5df32a212a9743a8bd1467b2",
+    kind: FileKind::DiarizationArchive,
+};
+
+#[cfg(target_os = "macos")]
+const DIARIZATION_RELEASE: RemoteFile = RemoteFile {
+    label: "sherpa-onnx",
+    file_name: "sherpa-onnx-v2.0.1-osx-arm64-shared-no-tts.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-osx-arm64-shared-no-tts.tar.bz2",
+    size: 18_663_994,
+    sha256: "4fcc6c77c8d8d2e2f04cfdc17c6fd224c01469b78529370eb9d8e0e5ec97ac79",
     kind: FileKind::DiarizationArchive,
 };
 
@@ -176,7 +283,7 @@ pub struct DiarizationTools {
     pub exe: PathBuf,
     pub segmentation_model: PathBuf,
     pub embedding_model: PathBuf,
-    /// `sherpa-onnx-c-api.dll`, à côté de l'ONNX Runtime qu'elle charge.
+    /// API C de sherpa-onnx (`EMBEDDING_LIB`), à côté de l'ONNX Runtime qu'elle charge.
     pub embedding_lib: PathBuf,
 }
 
@@ -282,7 +389,7 @@ fn recommended_model(hw: &HardwareProfile) -> &'static str {
 /// carte Vulkan (`vulkan_device`, son numéro chez Vulkan, qui ne suit pas l'ordre de DXGI).
 fn compute_args(backend: Backend, hw: &HardwareProfile, vulkan_device: Option<usize>) -> Vec<String> {
     match backend {
-        Backend::Cuda => vec!["-t".into(), GPU_THREADS.to_string()],
+        Backend::Cuda | Backend::Metal => vec!["-t".into(), GPU_THREADS.to_string()],
         Backend::Vulkan => {
             let mut args = vec!["-t".into(), GPU_THREADS.to_string()];
             if let Some(index) = vulkan_device {
@@ -313,14 +420,20 @@ fn parse_vulkan_devices(output: &str) -> Vec<String> {
 }
 
 /// Numéro chez Vulkan de la carte que DXGI appelle `name` (même nom chez les deux, à la casse
-/// près ; sinon, l'un contient l'autre).
+/// près ; sinon, l'un contient l'autre ; sinon, même marque en premier mot, pour les noms
+/// génériques que donne Linux comme « Intel Graphics »).
 fn vulkan_index(devices: &[String], name: &str) -> Option<usize> {
     let name = name.trim().to_lowercase();
     let lowered: Vec<String> = devices.iter().map(|d| d.to_lowercase()).collect();
+    let brand = |text: &str| text.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_string();
     lowered
         .iter()
         .position(|d| *d == name)
         .or_else(|| lowered.iter().position(|d| !d.is_empty() && (d.contains(&name) || name.contains(d.as_str()))))
+        .or_else(|| {
+            let wanted = brand(&name);
+            lowered.iter().position(|d| !wanted.is_empty() && brand(d) == wanted)
+        })
 }
 
 /// Appareil réellement utilisé, d'après le journal de whisper-server. whisper.cpp écrit
@@ -1088,6 +1201,7 @@ impl LocalWhisperService {
                 return Err(cancelled());
             }
             if let Ok(Some(exit)) = child.try_wait() {
+                #[cfg(windows)]
                 if exit.code() == Some(STATUS_DLL_NOT_FOUND) {
                     let system_dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
                         .join("System32");
@@ -1542,13 +1656,17 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
 }
 
 /// `STATUS_DLL_NOT_FOUND` : Windows n'a pas trouvé une DLL au démarrage du programme.
+#[cfg(windows)]
 const STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135_u32 as i32;
 /// DLL de whisper.cpp que charge `whisper-server.exe` au démarrage (builds CUDA et CPU).
+#[cfg(windows)]
 const SERVER_DLLS: [&str; 3] = ["whisper.dll", "ggml.dll", "ggml-base.dll"];
 /// DLL du Visual C++ Redistributable x64 dont dépend whisper.cpp.
+#[cfg(windows)]
 const VC_RUNTIME_DLLS: [&str; 4] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"];
 
 /// Explique un arrêt `STATUS_DLL_NOT_FOUND` de whisper-server : quelles DLL manquent et quoi faire.
+#[cfg(windows)]
 fn missing_dll_message(server_dir: &Path, system_dir: &Path) -> String {
     let server_missing: Vec<&str> = SERVER_DLLS.into_iter().filter(|f| !server_dir.join(f).is_file()).collect();
     let runtime_missing: Vec<&str> = VC_RUNTIME_DLLS.into_iter().filter(|f| !system_dir.join(f).is_file()).collect();
@@ -1579,8 +1697,8 @@ fn missing_dll_message(server_dir: &Path, system_dir: &Path) -> String {
     message
 }
 
-/// Extrait les .exe et .dll de l'archive whisper.cpp à plat dans `bin_dir`, vidé au préalable
-/// (les DLL d'une ancienne version ne doivent pas être chargées à la place des nouvelles).
+/// Extrait le programme et les bibliothèques de l'archive whisper.cpp à plat dans `bin_dir`, vidé
+/// au préalable (les DLL d'une ancienne version ne doivent pas être chargées à la place des nouvelles).
 fn extract_server(zip_path: &Path, bin_dir: &Path, marker: &str) -> AppResult<()> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| local_error(format!("Archive invalide : {e}")))?;
@@ -1602,7 +1720,7 @@ fn extract_server(zip_path: &Path, bin_dir: &Path, marker: &str) -> AppResult<()
             continue;
         };
         let lower = name.to_string_lossy().to_ascii_lowercase();
-        if !(lower.ends_with(".dll") || lower == SERVER_EXE) {
+        if !(is_shared_library(&lower) || lower == SERVER_EXE) {
             continue;
         }
         let mut out = std::fs::File::create(bin_dir.join(&name))?;
@@ -1610,14 +1728,16 @@ fn extract_server(zip_path: &Path, bin_dir: &Path, marker: &str) -> AppResult<()
     }
 
     if !bin_dir.join(SERVER_EXE).is_file() {
-        return Err(local_error("whisper-server.exe absent de l'archive"));
+        return Err(local_error(format!("{SERVER_EXE} absent de l'archive")));
     }
+    make_executable(&bin_dir.join(SERVER_EXE))?;
     std::fs::write(bin_dir.join(marker), b"ok")?;
     Ok(())
 }
 
 /// Extrait d'une archive sherpa-onnx (.tar.bz2) l'outil de séparation des intervenants, les
-/// DLL de son dossier `bin/` (ONNX Runtime) et l'API C de `lib/`, à plat dans `dir`.
+/// DLL de son dossier `bin/` (ONNX Runtime sous Windows), l'API C et, hors Windows, ONNX Runtime
+/// de `lib/`, à plat dans `dir`.
 fn extract_diarization(archive_path: &Path, dir: &Path) -> AppResult<()> {
     std::fs::create_dir_all(dir)?;
     let file = std::fs::File::open(archive_path)?;
@@ -1635,8 +1755,8 @@ fn extract_diarization(archive_path: &Path, dir: &Path) -> AppResult<()> {
         let Some(name) = path.file_name().map(|n| n.to_owned()) else { continue };
         let lower = name.to_string_lossy().to_ascii_lowercase();
         let wanted = match parent.as_deref() {
-            Some("bin") => lower.ends_with(".dll") || lower == DIARIZATION_EXE,
-            Some("lib") => lower == EMBEDDING_LIB,
+            Some("bin") => is_shared_library(&lower) || lower == DIARIZATION_EXE,
+            Some("lib") => lower == EMBEDDING_LIB || (!cfg!(windows) && lower.starts_with("libonnxruntime")),
             _ => false,
         };
         if !wanted {
@@ -1651,6 +1771,7 @@ fn extract_diarization(archive_path: &Path, dir: &Path) -> AppResult<()> {
             return Err(local_error(format!("{required} absent de l'archive")));
         }
     }
+    make_executable(&dir.join(DIARIZATION_EXE))?;
     std::fs::write(dir.join(DIARIZATION_MARKER), b"ok")?;
     Ok(())
 }
@@ -1707,6 +1828,22 @@ mod tests {
 
     const TEST_MARKER: &str = ".installed-test";
 
+    /// Nom d'une bibliothèque partagée sur ce système : `ggml.dll`, `libggml.so`, `libggml.dylib`.
+    fn lib(stem: &str) -> String {
+        if cfg!(windows) {
+            format!("{stem}.dll")
+        } else if cfg!(target_os = "macos") {
+            format!("lib{stem}.dylib")
+        } else {
+            format!("lib{stem}.so")
+        }
+    }
+
+    /// Nom d'un programme sur ce système.
+    fn exe(stem: &str) -> String {
+        if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() }
+    }
+
     #[test]
     fn maps_locale_to_whisper_language() {
         assert_eq!(whisper_language("fr-FR"), "fr");
@@ -1749,7 +1886,7 @@ mod tests {
     #[test]
     fn catalog_is_consistent() {
         assert!(find_model(DEFAULT_MODEL_ID).is_ok());
-        for file in MODELS.iter().map(|m| &m.file).chain([&CUDA_SERVER, &VULKAN_SERVER, &CPU_SERVER, &VAD_MODEL]) {
+        for file in MODELS.iter().map(|m| &m.file).chain(ALL_SERVERS).chain([&VAD_MODEL, &DIARIZATION_RELEASE]) {
             assert_eq!(file.sha256.len(), 64, "{}", file.label);
             assert!(file.url.starts_with("https://"), "{}", file.label);
         }
@@ -1760,7 +1897,7 @@ mod tests {
             assert!(find_model(id).is_ok(), "{id}");
         }
         // Les builds ne partagent ni dossier ni marqueur.
-        let builds: Vec<_> = [&CUDA_SERVER, &VULKAN_SERVER, &CPU_SERVER]
+        let builds: Vec<_> = ALL_SERVERS
             .iter()
             .map(|file| match file.kind {
                 FileKind::ServerZip { dir, marker } => (dir, marker),
@@ -1857,6 +1994,9 @@ mod tests {
         let amd = vec!["AMD Radeon RX 7600".to_string()];
         assert_eq!(vulkan_index(&amd, "AMD Radeon RX 7600 Series"), Some(0));
         assert_eq!(vulkan_index(&devices, "AMD Radeon RX 7600"), None);
+        // Noms génériques de Linux : la marque suffit.
+        assert_eq!(vulkan_index(&devices, "Intel Graphics"), Some(0));
+        assert_eq!(vulkan_index(&amd, "AMD Radeon"), Some(0));
         assert_eq!(vulkan_index(&[], "Intel(R) UHD Graphics"), None);
     }
 
@@ -1883,13 +2023,13 @@ mod tests {
         let model = find_model(DEFAULT_MODEL_ID).unwrap();
 
         let with_card = service_with(dir.0.clone(), profile(4 * GB, 32 * GB, 8));
-        assert_eq!(with_card.required_files(model)[0].file_name, CUDA_SERVER.file_name);
+        assert_eq!(with_card.required_files(model)[0].file_name, server_for(NVIDIA_BACKEND).file_name);
 
         let integrated_only = service_with(dir.0.clone(), profile(0, 32 * GB, 8));
-        assert_eq!(integrated_only.required_files(model)[0].file_name, VULKAN_SERVER.file_name);
+        assert_eq!(integrated_only.required_files(model)[0].file_name, server_for(Backend::Vulkan).file_name);
 
         let without_card = service_with(dir.0.clone(), cpu_only(32 * GB, 8));
-        assert_eq!(without_card.required_files(model)[0].file_name, CPU_SERVER.file_name);
+        assert_eq!(without_card.required_files(model)[0].file_name, server_for(Backend::Cpu).file_name);
     }
 
     /// Essai réel du build Vulkan sur le GPU intégré, cartes NVIDIA masquées : téléchargement
@@ -1972,7 +2112,7 @@ mod tests {
         // Installé quand le programme, le VAD et le fichier (à la bonne taille) sont là.
         let model = service.model("hf-bbbbbbbbbbbb").unwrap();
         assert_eq!(service.required_files(model)[2].url, "https://huggingface.co/org/repo/resolve/c0ffee/ggml-model.bin");
-        let FileKind::ServerZip { dir: bin, marker } = CUDA_SERVER.kind else { unreachable!() };
+        let FileKind::ServerZip { dir: bin, marker } = server_for(NVIDIA_BACKEND).kind else { unreachable!() };
         std::fs::create_dir_all(service.server_dir(bin)).unwrap();
         std::fs::write(service.server_dir(bin).join(SERVER_EXE), b"exe").unwrap();
         std::fs::write(service.server_dir(bin).join(marker), b"ok").unwrap();
@@ -2021,6 +2161,47 @@ mod tests {
         // Téléchargement par le lien figé au commit, taille et SHA-256 vérifiés.
         service.install(&id, Arc::new(AtomicBool::new(false)), |_| {}).await.unwrap();
         assert!(service.is_model_installed(&id));
+    }
+
+    /// Essai réel du build whisper.cpp de ce système (Linux : Vulkan ou processeur ; macOS :
+    /// Metal ; Windows : celui que choisit le placement) avec ggml-tiny, ajouté depuis Hugging Face.
+    /// `MEETSCRIBE_TEST_SERVER_ZIP` : zip du serveur déjà téléchargé (artefact d'un workflow),
+    /// sinon il est téléchargé depuis sa release. Lancement :
+    /// `MEETSCRIBE_TEST_WAV=<wav 16 kHz> cargo test transcribes_with_the_build_of_this_system -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "télécharge un modèle et lance whisper-server"]
+    async fn transcribes_with_the_build_of_this_system() {
+        let wav = std::fs::read(std::env::var("MEETSCRIBE_TEST_WAV").expect("MEETSCRIBE_TEST_WAV")).unwrap();
+        let dir = TempDir::new();
+        let hw = HardwareProfile::detect();
+        println!("{hw:#?}");
+        let service = service_with(dir.0.clone(), hw);
+        let id = service.add_custom_model("https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin").await.unwrap();
+        let placement = service.placement_for(service.model(&id).unwrap());
+        println!("placement : {placement:?}");
+        if let Ok(zip) = std::env::var("MEETSCRIBE_TEST_SERVER_ZIP") {
+            let FileKind::ServerZip { dir: bin, marker } = server_for(placement.backend).kind else { unreachable!() };
+            extract_server(Path::new(&zip), &service.server_dir(bin), marker).unwrap();
+        }
+        service.install(&id, Arc::new(AtomicBool::new(false)), |_| {}).await.unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let port = service.ensure_running(&id, &cancel, &mut |_: TranscriptionProgressEvent| {}).await.unwrap();
+        println!("modèle chargé en {:.1} s", started.elapsed().as_secs_f64());
+        let log = std::fs::read_to_string(dir.0.join("whisper-server.log")).unwrap();
+        for line in log.lines().filter(|l| l.contains("load_backend") || l.contains("whisper_backend_init_gpu") || l.contains("ggml_vulkan: ")) {
+            println!("  {line}");
+        }
+
+        let started = Instant::now();
+        let result = service.infer(port, wav, "fr", None, &cancel).await.unwrap();
+        println!("transcrit en {:.1} s : {} segments", started.elapsed().as_secs_f64(), result.segments.len());
+        for segment in result.segments.iter().take(3) {
+            println!("  {}", segment.text.trim());
+        }
+        assert!(!result.segments.is_empty());
+        service.unload().await;
     }
 
     // ------------------------------------------------------------------ outils
@@ -2107,26 +2288,33 @@ mod tests {
         let dir = TempDir::new();
         let archive = dir.0.join("sherpa.tar.bz2");
         let target = dir.0.join("diarization");
-        tar_bz2_with(
-            &archive,
-            &[
-                ("sherpa/bin/sherpa-onnx-offline-speaker-diarization.exe", b"exe"),
-                ("sherpa/bin/onnxruntime.dll", b"ort"),
-                ("sherpa/bin/sherpa-onnx-offline.exe", b"autre outil"),
-                ("sherpa/lib/sherpa-onnx-c-api.dll", b"capi"),
-                ("sherpa/lib/sherpa-onnx-cxx-api.dll", b"cxx"),
-                ("sherpa/lib/sherpa-onnx-c-api.lib", b"import"),
-                ("sherpa/README.md", b"doc"),
-            ],
-        );
+        // ONNX Runtime : dans `bin/` sous Windows, dans `lib/` ailleurs.
+        let runtime_dir = if cfg!(windows) { "bin" } else { "lib" };
+        let entries = [
+            (format!("sherpa/bin/{DIARIZATION_EXE}"), &b"exe"[..]),
+            (format!("sherpa/{runtime_dir}/{}", lib("onnxruntime")), b"ort"),
+            (format!("sherpa/bin/{}", exe("sherpa-onnx-offline")), b"autre outil"),
+            (format!("sherpa/lib/{EMBEDDING_LIB}"), b"capi"),
+            (format!("sherpa/lib/{}", lib("sherpa-onnx-cxx-api")), b"cxx"),
+            ("sherpa/lib/sherpa-onnx-c-api.lib".to_string(), b"import"),
+            ("sherpa/README.md".to_string(), b"doc"),
+        ];
+        let entries: Vec<(&str, &[u8])> = entries.iter().map(|(name, data)| (name.as_str(), *data)).collect();
+        tar_bz2_with(&archive, &entries);
 
         extract_diarization(&archive, &target).unwrap();
         assert_eq!(std::fs::read(target.join(DIARIZATION_EXE)).unwrap(), b"exe");
-        assert_eq!(std::fs::read(target.join("onnxruntime.dll")).unwrap(), b"ort");
+        assert_eq!(std::fs::read(target.join(lib("onnxruntime"))).unwrap(), b"ort");
         assert_eq!(std::fs::read(target.join(EMBEDDING_LIB)).unwrap(), b"capi");
         assert!(target.join(DIARIZATION_MARKER).is_file());
-        for ignored in ["sherpa-onnx-offline.exe", "sherpa-onnx-cxx-api.dll", "sherpa-onnx-c-api.lib", "README.md"] {
-            assert!(!target.join(ignored).exists(), "{ignored} ne doit pas être extrait");
+        for ignored in [exe("sherpa-onnx-offline"), lib("sherpa-onnx-cxx-api"), "sherpa-onnx-c-api.lib".into(), "README.md".into()] {
+            assert!(!target.join(&ignored).exists(), "{ignored} ne doit pas être extrait");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(target.join(DIARIZATION_EXE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "l'outil doit être exécutable");
         }
     }
 
@@ -2135,7 +2323,7 @@ mod tests {
         let dir = TempDir::new();
         let archive = dir.0.join("sherpa.tar.bz2");
         let target = dir.0.join("diarization");
-        tar_bz2_with(&archive, &[("sherpa/bin/onnxruntime.dll", b"ort")]);
+        tar_bz2_with(&archive, &[(&format!("sherpa/bin/{}", lib("onnxruntime")), b"ort")]);
 
         let error = extract_diarization(&archive, &target).unwrap_err();
         assert!(error.to_string().contains("absent de l'archive"));
@@ -2143,7 +2331,7 @@ mod tests {
         assert!(extract_diarization(&dir.0.join("absent.tar.bz2"), &target).is_err());
 
         // Archive d'une version sans l'API C : l'outil seul ne suffit plus.
-        tar_bz2_with(&archive, &[("sherpa/bin/sherpa-onnx-offline-speaker-diarization.exe", b"exe")]);
+        tar_bz2_with(&archive, &[(&format!("sherpa/bin/{DIARIZATION_EXE}"), b"exe")]);
         let error = extract_diarization(&archive, &target).unwrap_err();
         assert!(error.to_string().contains(EMBEDDING_LIB), "{error}");
         assert!(!target.join(DIARIZATION_MARKER).exists());
@@ -2313,6 +2501,7 @@ mod tests {
         assert_eq!(real_path(&absent), absent);
     }
 
+    #[cfg(windows)]
     #[test]
     fn missing_dll_message_names_the_missing_files() {
         let dir = TempDir::new();
@@ -2343,22 +2532,30 @@ mod tests {
         let dir = TempDir::new();
         let archive = dir.0.join("whisper.zip");
         let bin = dir.0.join("bin");
+        // Majuscules : les DLL de certaines archives Windows s'appellent `*.DLL`.
+        let ggml = if cfg!(windows) { "ggml.DLL".to_string() } else { lib("ggml") };
         zip_with(
             &archive,
             &[
-                ("Release/whisper-server.exe", b"exe"),
-                ("Release/ggml.DLL", b"dll"),
+                (&format!("Release/{SERVER_EXE}"), b"exe"),
+                (&format!("Release/{ggml}"), b"dll"),
                 ("Release/readme.txt", b"ignore"),
-                ("../evil.dll", b"hors dossier"),
+                (&format!("../{}", lib("evil")), b"hors dossier"),
             ],
         );
 
         extract_server(&archive, &bin, TEST_MARKER).unwrap();
         assert_eq!(std::fs::read(bin.join(SERVER_EXE)).unwrap(), b"exe");
-        assert_eq!(std::fs::read(bin.join("ggml.DLL")).unwrap(), b"dll");
+        assert_eq!(std::fs::read(bin.join(&ggml)).unwrap(), b"dll");
         assert!(bin.join(TEST_MARKER).is_file());
         assert!(!bin.join("readme.txt").exists());
-        assert!(!dir.0.join("evil.dll").exists(), "une entrée « ../ » ne doit pas sortir du dossier");
+        assert!(!dir.0.join(lib("evil")).exists(), "une entrée « ../ » ne doit pas sortir du dossier");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(bin.join(SERVER_EXE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "le serveur doit être exécutable");
+        }
     }
 
     #[test]
@@ -2367,14 +2564,14 @@ mod tests {
         let archive = dir.0.join("whisper.zip");
         let bin = dir.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for old in ["cudart64_110.dll", ".installed-v1.9.2-cublas-11.8"] {
+        for old in [lib("cudart64_110"), ".installed-v1.9.2-cublas-11.8".into()] {
             std::fs::write(bin.join(old), b"ancien").unwrap();
         }
-        zip_with(&archive, &[("Release/whisper-server.exe", b"exe"), ("Release/cublas64_12.dll", b"dll")]);
+        zip_with(&archive, &[(&format!("Release/{SERVER_EXE}"), b"exe"), (&format!("Release/{}", lib("cublas64_12")), b"dll")]);
 
         extract_server(&archive, &bin, TEST_MARKER).unwrap();
-        assert!(bin.join("cublas64_12.dll").is_file());
-        assert!(!bin.join("cudart64_110.dll").exists(), "DLL de l'ancienne version supprimée");
+        assert!(bin.join(lib("cublas64_12")).is_file());
+        assert!(!bin.join(lib("cudart64_110")).exists(), "DLL de l'ancienne version supprimée");
         assert!(!bin.join(".installed-v1.9.2-cublas-11.8").exists());
     }
 
@@ -2383,7 +2580,7 @@ mod tests {
         let dir = TempDir::new();
         let archive = dir.0.join("whisper.zip");
         let bin = dir.0.join("bin");
-        zip_with(&archive, &[("ggml.dll", b"dll")]);
+        zip_with(&archive, &[(&lib("ggml"), b"dll")]);
 
         let error = extract_server(&archive, &bin, TEST_MARKER).unwrap_err();
         assert!(error.to_string().contains("absent de l'archive"));
@@ -2396,10 +2593,10 @@ mod tests {
         let archive = dir.0.join("faux.zip");
         let bin = dir.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("ggml.dll"), b"existant").unwrap();
+        std::fs::write(bin.join(lib("ggml")), b"existant").unwrap();
         std::fs::write(&archive, b"ce n'est pas une archive").unwrap();
         assert!(extract_server(&archive, &bin, TEST_MARKER).is_err());
-        assert!(bin.join("ggml.dll").is_file(), "une archive illisible ne doit pas vider le dossier");
+        assert!(bin.join(lib("ggml")).is_file(), "une archive illisible ne doit pas vider le dossier");
     }
 
     // ------------------------------------------------------------------ état d'installation
@@ -2416,17 +2613,19 @@ mod tests {
     fn server_is_present_only_with_exe_and_marker() {
         let dir = TempDir::new();
         let service = service_in(dir.0.clone());
-        let FileKind::ServerZip { dir: bin, marker } = CUDA_SERVER.kind else { unreachable!() };
+        let FileKind::ServerZip { dir: bin, marker } = server_for(NVIDIA_BACKEND).kind else { unreachable!() };
         let bin = service.server_dir(bin);
         std::fs::create_dir_all(&bin).unwrap();
 
+        let server = server_for(NVIDIA_BACKEND);
         std::fs::write(bin.join(SERVER_EXE), b"exe").unwrap();
-        assert!(!service.is_present(&CUDA_SERVER));
+        assert!(!service.is_present(server));
         // Marqueur d'une ancienne version : il faut retélécharger.
         std::fs::write(bin.join(".installed-v1.9.2-cublas-11.8"), b"ok").unwrap();
-        assert!(!service.is_present(&CUDA_SERVER));
+        assert!(!service.is_present(server));
         std::fs::write(bin.join(marker), b"ok").unwrap();
-        assert!(service.is_present(&CUDA_SERVER));
+        assert!(service.is_present(server));
+        #[cfg(windows)]
         assert!(!service.is_present(&CPU_SERVER), "chaque build a son dossier");
     }
 
@@ -2455,7 +2654,7 @@ mod tests {
             assert!(!listed.installed);
             // Tout manque : programme CUDA (tout tient dans 4 Go) + VAD + modèle.
             assert_eq!(listed.device, Device::Gpu, "{}", model.id);
-            assert_eq!(listed.missing_bytes, CUDA_SERVER.size + VAD_MODEL.size + model.file.size);
+            assert_eq!(listed.missing_bytes, server_for(NVIDIA_BACKEND).size + VAD_MODEL.size + model.file.size);
         }
         let recommended: Vec<_> = status.models.iter().filter(|m| m.recommended).map(|m| m.id.as_str()).collect();
         assert_eq!(recommended, ["large-v3-turbo"]);
@@ -2463,7 +2662,7 @@ mod tests {
         let json = serde_json::to_value(&status).unwrap();
         assert!(json["models"][0]["missingBytes"].is_number());
         assert_eq!(json["models"][0]["device"], "gpu");
-        assert_eq!(json["models"][0]["backend"], "cuda");
+        assert_eq!(json["models"][0]["backend"], serde_json::to_value(NVIDIA_BACKEND).unwrap());
         assert_eq!(json["models"][0]["gpuName"], "NVIDIA GeForce RTX");
         assert_eq!(json["models"][0]["fit"], "ok");
         assert!(json["loadedDevice"].is_null());
@@ -2479,7 +2678,7 @@ mod tests {
             assert_eq!(listed.backend, Backend::Vulkan, "{}", listed.id);
             assert_eq!(listed.gpu_name.as_deref(), Some("Intel(R) UHD Graphics"));
             let model = find_model(&listed.id).unwrap();
-            assert_eq!(listed.missing_bytes, VULKAN_SERVER.size + VAD_MODEL.size + model.file.size);
+            assert_eq!(listed.missing_bytes, server_for(Backend::Vulkan).size + VAD_MODEL.size + model.file.size);
         }
     }
 
@@ -2492,7 +2691,7 @@ mod tests {
             assert_eq!(listed.device, Device::Cpu, "{}", listed.id);
             assert!(listed.gpu_name.is_none());
             let model = find_model(&listed.id).unwrap();
-            assert_eq!(listed.missing_bytes, CPU_SERVER.size + VAD_MODEL.size + model.file.size);
+            assert_eq!(listed.missing_bytes, server_for(Backend::Cpu).size + VAD_MODEL.size + model.file.size);
         }
     }
 

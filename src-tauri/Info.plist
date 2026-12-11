@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Complété par Tauri lors du build macOS. Sans ces phrases, macOS refuse l'accès au micro et au
+     son du système sans rien demander. -->
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SealedScribe enregistre votre voix pendant les réunions pour les transcrire.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>SealedScribe enregistre le son des autres participants de la réunion pour le transcrire.</string>
+</dict>
+</plist>

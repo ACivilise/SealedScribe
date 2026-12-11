@@ -13,7 +13,6 @@ use tokio::sync::Mutex;
 #[cfg(windows)]
 use super::wasapi_loopback::WasapiLoopbackService;
 
-#[cfg(windows)]
 use super::combined_audio::CombinedAudioService;
 
 /// Audio recording mode
@@ -21,7 +20,7 @@ use super::combined_audio::CombinedAudioService;
 pub enum RecordingMode {
     /// Record from microphone input (default CPAL behavior)
     Microphone,
-    /// Record system audio via WASAPI loopback (Windows only)
+    /// Record system audio via WASAPI loopback (Windows only ; ailleurs : micro seul)
     SystemLoopback,
     /// Record both microphone AND system audio mixed together (best for meetings)
     Combined,
@@ -41,7 +40,6 @@ pub struct AudioRecordingService {
     recording_mode: Arc<StdMutex<RecordingMode>>,
     #[cfg(windows)]
     loopback_service: WasapiLoopbackService,
-    #[cfg(windows)]
     combined_service: CombinedAudioService,
 }
 
@@ -58,7 +56,6 @@ impl AudioRecordingService {
             recording_mode: Arc::new(StdMutex::new(RecordingMode::default())),
             #[cfg(windows)]
             loopback_service: WasapiLoopbackService::new(),
-            #[cfg(windows)]
             combined_service: CombinedAudioService::new(),
         }
     }
@@ -92,11 +89,11 @@ impl AudioRecordingService {
 
         let mode = self.get_recording_mode()?;
         
+        if mode == RecordingMode::Combined {
+            return self.start_combined_recording(output_path, devices).await;
+        }
         #[cfg(windows)]
         {
-            if mode == RecordingMode::Combined {
-                return self.start_combined_recording(output_path, devices).await;
-            }
             if mode == RecordingMode::SystemLoopback {
                 return self.start_loopback_recording(output_path, devices.output).await;
             }
@@ -106,7 +103,6 @@ impl AudioRecordingService {
         self.start_microphone_recording(output_path, devices.input).await
     }
 
-    #[cfg(windows)]
     async fn start_combined_recording(&self, output_path: String, devices: RecordingDevices) -> AppResult<bool> {
         eprintln!("Starting combined recording (Mic + System Audio)...");
         
@@ -330,11 +326,11 @@ impl AudioRecordingService {
         
         self.is_recording.store(false, Ordering::SeqCst);
 
+        if mode == RecordingMode::Combined {
+            return self.combined_service.stop_recording();
+        }
         #[cfg(windows)]
         {
-            if mode == RecordingMode::Combined {
-                return self.combined_service.stop_recording();
-            }
             if mode == RecordingMode::SystemLoopback {
                 return self.loopback_service.stop_recording();
             }
@@ -350,11 +346,11 @@ impl AudioRecordingService {
     pub async fn get_audio_level(&self) -> AppResult<f32> {
         let mode = self.get_recording_mode()?;
         
+        if mode == RecordingMode::Combined {
+            return self.combined_service.get_audio_level();
+        }
         #[cfg(windows)]
         {
-            if mode == RecordingMode::Combined {
-                return self.combined_service.get_audio_level();
-            }
             if mode == RecordingMode::SystemLoopback {
                 return self.loopback_service.get_audio_level();
             }
@@ -368,17 +364,17 @@ impl AudioRecordingService {
     pub async fn test_audio_devices(&self) -> AppResult<bool> {
         let mode = self.get_recording_mode()?;
         
+        if mode == RecordingMode::Combined {
+            return CombinedAudioService::test_devices();
+        }
         #[cfg(windows)]
         {
-            if mode == RecordingMode::Combined {
-                return CombinedAudioService::test_devices();
-            }
             if mode == RecordingMode::SystemLoopback {
                 return WasapiLoopbackService::test_loopback_device();
             }
         }
         
-        let host = cpal::default_host();
+        let host = audio_devices::host();
         
         match host.default_input_device() {
             Some(device) => {

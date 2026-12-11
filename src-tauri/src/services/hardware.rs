@@ -1,5 +1,5 @@
-//! Capacités de la machine utiles au moteur local : cartes graphiques (DXGI), mémoire vive et
-//! cœurs du processeur. Sert à choisir où tourne un modèle Whisper (carte graphique ou processeur)
+//! Capacités de la machine utiles au moteur local : cartes graphiques (DXGI sous Windows, `/sys`
+//! et `nvidia-smi` sous Linux, puce Apple sous macOS), mémoire vive et cœurs du processeur. Sert à choisir où tourne un modèle Whisper (carte graphique ou processeur)
 //! et à recommander celui qui convient au PC.
 
 use serde::Serialize;
@@ -19,6 +19,8 @@ pub enum GpuVendor {
     Nvidia,
     Amd,
     Intel,
+    /// GPU d'une puce Apple (M1 et suivantes), en mémoire unifiée.
+    Apple,
     Other,
 }
 
@@ -77,15 +79,20 @@ pub enum Device {
     Cpu,
 }
 
-/// Build de whisper.cpp qui exécute un modèle : CUDA pour les cartes NVIDIA (le plus rapide),
-/// Vulkan pour les cartes AMD et Intel, dédiées ou intégrées.
+/// Build de whisper.cpp qui exécute un modèle : CUDA pour les cartes NVIDIA sous Windows (le plus
+/// rapide), Vulkan pour les autres cartes (et pour NVIDIA sous Linux), Metal sur puce Apple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Cuda,
     Vulkan,
+    Metal,
     Cpu,
 }
+
+/// Build des cartes NVIDIA : CUDA sous Windows ; Vulkan ailleurs, faute de build CUDA publié
+/// pour Linux (le pilote propriétaire de NVIDIA fournit Vulkan).
+pub const NVIDIA_BACKEND: Backend = if cfg!(windows) { Backend::Cuda } else { Backend::Vulkan };
 
 /// Le modèle tient-il dans la mémoire de l'appareil qui l'exécute ?
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -138,10 +145,12 @@ impl HardwareProfile {
         self.gpus.iter().enumerate().filter(|(_, gpu)| keep(gpu)).max_by_key(|(_, gpu)| gpu.memory_bytes)
     }
 
-    /// Carte graphique dédiée principale : la NVIDIA qui a le plus de mémoire, sinon la carte AMD
-    /// ou Intel dédiée qui en a le plus. C'est elle qui porte les modèles qui y tiennent.
+    /// Carte graphique dédiée principale : la NVIDIA qui a le plus de mémoire, sinon le GPU d'une
+    /// puce Apple, sinon la carte AMD ou Intel dédiée qui en a le plus. C'est elle qui porte les
+    /// modèles qui y tiennent.
     pub fn dedicated_gpu(&self) -> Option<&GpuInfo> {
         self.largest(|gpu| gpu.vendor == GpuVendor::Nvidia)
+            .or_else(|| self.largest(|gpu| gpu.vendor == GpuVendor::Apple))
             .or_else(|| self.largest(|gpu| matches!(gpu.vendor, GpuVendor::Amd | GpuVendor::Intel) && !gpu.integrated))
             .map(|(_, gpu)| gpu)
     }
@@ -152,17 +161,23 @@ impl HardwareProfile {
     }
 
     /// Où exécuter un modèle, du plus rapide au plus lent :
-    /// 1. la carte NVIDIA (CUDA) s'il tient dans sa mémoire ;
-    /// 2. la carte AMD ou Intel dédiée (Vulkan) s'il tient dans sa mémoire ;
-    /// 3. le GPU intégré (Vulkan), qui calcule dans la mémoire vive : environ 3 fois plus rapide
+    /// 1. la carte NVIDIA (CUDA, Vulkan hors Windows) s'il tient dans sa mémoire ;
+    /// 2. le GPU d'une puce Apple (Metal), dans la part de mémoire unifiée que lui laisse macOS ;
+    /// 3. la carte AMD ou Intel dédiée (Vulkan) s'il tient dans sa mémoire ;
+    /// 4. le GPU intégré (Vulkan), qui calcule dans la mémoire vive : environ 3 fois plus rapide
     ///    que le processeur sur un Intel UHD de 11e génération ;
-    /// 4. le processeur.
+    /// 5. le processeur.
     ///
     /// Les GPU intégrés et le processeur laissent au moins la moitié de la mémoire vive au reste du PC.
     pub fn place(&self, model_memory_bytes: u64) -> Placement {
         if let Some((index, gpu)) = self.largest(|gpu| gpu.vendor == GpuVendor::Nvidia) {
             if gpu.holds(model_memory_bytes) {
-                return Placement::gpu(Backend::Cuda, index);
+                return Placement::gpu(NVIDIA_BACKEND, index);
+            }
+        }
+        if let Some((index, gpu)) = self.largest(|gpu| gpu.vendor == GpuVendor::Apple) {
+            if gpu.holds(model_memory_bytes) {
+                return Placement::gpu(Backend::Metal, index);
             }
         }
         if let Some((index, gpu)) = self.largest(|gpu| matches!(gpu.vendor, GpuVendor::Amd | GpuVendor::Intel) && !gpu.integrated) {
@@ -268,7 +283,148 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux : cartes lues dans `/sys/class/drm`, mémoire des cartes AMD donnée par le pilote amdgpu,
+/// nom et mémoire des cartes NVIDIA par `nvidia-smi` (pilote propriétaire, le seul qui fournit
+/// Vulkan correctement). Une carte Intel sans mémoire connue compte comme GPU intégré.
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::{GpuInfo, GpuVendor};
+    use std::path::Path;
+
+    pub fn gpus() -> Vec<GpuInfo> {
+        let mut cards: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir("/sys/class/drm")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // `card0`, pas `card0-eDP-1` (un écran) ni `renderD128`.
+                let index = name.strip_prefix("card")?.parse::<u32>().ok()?;
+                Some((index, entry.path().join("device")))
+            })
+            .collect();
+        cards.sort();
+        let mut nvidia = nvidia_smi().into_iter();
+        cards
+            .iter()
+            .filter_map(|(_, device)| {
+                let vendor = GpuVendor::from_pci_id(read_hex(&device.join("vendor"))?);
+                match vendor {
+                    GpuVendor::Nvidia => {
+                        let (name, memory) = nvidia.next()?;
+                        Some(GpuInfo::new(name, vendor, memory))
+                    }
+                    GpuVendor::Amd => {
+                        let memory = read_u64(&device.join("mem_info_vram_total")).unwrap_or(0);
+                        Some(GpuInfo::new("AMD Radeon".to_string(), vendor, memory))
+                    }
+                    GpuVendor::Intel => Some(GpuInfo::new("Intel Graphics".to_string(), vendor, 0)),
+                    // Carte virtuelle (machine virtuelle, WSL) : pas de calcul utile.
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn read_hex(path: &Path) -> Option<u32> {
+        let text = std::fs::read_to_string(path).ok()?;
+        u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    }
+
+    fn read_u64(path: &Path) -> Option<u64> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    /// Cartes NVIDIA, dans l'ordre du bus PCI (celui de `/sys/class/drm`) : nom et mémoire en octets.
+    fn nvidia_smi() -> Vec<(String, u64)> {
+        let Ok(output) = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// « NVIDIA GeForce RTX 3050 Ti Laptop GPU, 4096 » (mémoire en Mio).
+    pub(super) fn parse_nvidia_smi(output: &str) -> Vec<(String, u64)> {
+        output
+            .lines()
+            .filter_map(|line| {
+                let (name, mib) = line.rsplit_once(',')?;
+                let mib: u64 = mib.trim().parse().ok()?;
+                Some((name.trim().to_string(), mib * 1024 * 1024))
+            })
+            .collect()
+    }
+
+    pub fn total_memory() -> Option<u64> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb: u64 = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()?;
+        Some(kb * 1024)
+    }
+
+    /// Couples (processeur, cœur) distincts de `/proc/cpuinfo`.
+    pub fn physical_cores() -> Option<usize> {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        count_physical_cores(&cpuinfo)
+    }
+
+    pub(super) fn count_physical_cores(cpuinfo: &str) -> Option<usize> {
+        let mut cores = std::collections::HashSet::new();
+        for block in cpuinfo.split("\n\n") {
+            let field = |key: &str| {
+                block.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name.trim() == key).then(|| value.trim().to_string())
+                })
+            };
+            if let Some(core) = field("core id") {
+                cores.insert((field("physical id").unwrap_or_default(), core));
+            }
+        }
+        (!cores.is_empty()).then_some(cores.len())
+    }
+}
+
+/// macOS : sur puce Apple, le GPU calcule dans la mémoire unifiée, dont macOS lui laisse environ
+/// les deux tiers (`recommendedMaxWorkingSetSize` de Metal). Les Mac Intel ne sont pas pris en
+/// charge par le build Metal (arm64) : processeur seulement.
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{GpuInfo, GpuVendor};
+
+    fn sysctl(name: &str) -> Option<String> {
+        let output = std::process::Command::new("sysctl").args(["-n", name]).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    pub fn gpus() -> Vec<GpuInfo> {
+        if !cfg!(target_arch = "aarch64") {
+            return Vec::new();
+        }
+        let chip = sysctl("machdep.cpu.brand_string").unwrap_or_else(|| "Apple".to_string());
+        let memory = total_memory().unwrap_or(0) / 3 * 2;
+        vec![GpuInfo::new(format!("{chip} GPU"), GpuVendor::Apple, memory)]
+    }
+
+    pub fn total_memory() -> Option<u64> {
+        sysctl("hw.memsize")?.parse().ok()
+    }
+
+    pub fn physical_cores() -> Option<usize> {
+        sysctl("hw.physicalcpu")?.parse().ok()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     pub fn gpus() -> Vec<super::GpuInfo> {
         Vec::new()
@@ -351,8 +507,9 @@ pub(crate) mod tests {
     fn a_model_goes_on_the_nvidia_card_with_cuda_when_it_fits_beside_the_reserve() {
         let hw = profile(4 * GB, 32 * GB, 8);
         let placement = hw.place(1_600 * MB);
-        assert_eq!(placement, Placement::gpu(Backend::Cuda, 1));
-        assert_eq!(hw.place(4 * GB - GPU_RESERVED_BYTES).backend, Backend::Cuda);
+        assert_eq!(placement, Placement::gpu(NVIDIA_BACKEND, 1));
+        assert_eq!(hw.place(4 * GB - GPU_RESERVED_BYTES).backend, NVIDIA_BACKEND);
+        assert_eq!(NVIDIA_BACKEND, if cfg!(windows) { Backend::Cuda } else { Backend::Vulkan });
     }
 
     #[test]
@@ -368,6 +525,32 @@ pub(crate) mod tests {
         assert_eq!(hw.place(3 * GB), Placement::gpu(Backend::Vulkan, 1));
         // Trop gros pour la carte : GPU intégré.
         assert_eq!(hw.place(9 * GB), Placement::gpu(Backend::Vulkan, 0));
+    }
+
+    #[test]
+    fn an_apple_chip_runs_models_with_metal_in_its_share_of_unified_memory() {
+        let hw = HardwareProfile {
+            gpus: vec![gpu("Apple M2 GPU", GpuVendor::Apple, 16 * GB / 3 * 2)],
+            ..no_gpu(16 * GB)
+        };
+        assert!(!hw.gpus[0].integrated);
+        assert_eq!(hw.dedicated_gpu().unwrap().name, "Apple M2 GPU");
+        assert_eq!(hw.place(1_600 * MB), Placement::gpu(Backend::Metal, 0));
+        assert_eq!(hw.place(11 * GB).backend, Backend::Cpu);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reads_nvidia_smi_and_cpuinfo() {
+        assert_eq!(
+            platform::parse_nvidia_smi("NVIDIA GeForce RTX 3050 Ti Laptop GPU, 4096\nN/A, oops\n"),
+            [("NVIDIA GeForce RTX 3050 Ti Laptop GPU".to_string(), 4096 * 1024 * 1024)]
+        );
+        let cpuinfo = "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\n\
+                       processor\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\n\
+                       processor\t: 2\nphysical id\t: 0\ncore id\t\t: 1\n";
+        assert_eq!(platform::count_physical_cores(cpuinfo), Some(2));
+        assert_eq!(platform::count_physical_cores("processor\t: 0\n"), None);
     }
 
     #[test]
@@ -401,7 +584,7 @@ pub(crate) mod tests {
         println!("{hw:#?}"); // visible avec `cargo test detection -- --nocapture`
         assert!(hw.logical_cores >= 1);
         assert!(hw.physical_cores >= 1 && hw.physical_cores <= hw.logical_cores);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         assert!(hw.total_memory_bytes > 0);
     }
 
@@ -415,5 +598,7 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(Fit::TooBig).unwrap(), "tooBig");
         assert_eq!(serde_json::to_value(Device::Gpu).unwrap(), "gpu");
         assert_eq!(serde_json::to_value(Backend::Vulkan).unwrap(), "vulkan");
+        assert_eq!(serde_json::to_value(Backend::Metal).unwrap(), "metal");
+        assert_eq!(serde_json::to_value(GpuVendor::Apple).unwrap(), "apple");
     }
 }

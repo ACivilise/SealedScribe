@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { en, type MessageKey } from './en';
 import { fr } from './fr';
+import { PLATFORM, platformOverride } from './platform';
 
 export type { MessageKey } from './en';
 
@@ -69,7 +70,7 @@ applyDocumentLang(useLocaleStore.getState().locale);
 export type TranslateParams = Record<string, string | number>;
 
 function format(locale: Locale, key: MessageKey, params?: TranslateParams): string {
-  const template = dictionaries[locale][key] ?? en[key];
+  const template = platformOverride(PLATFORM, locale, key) ?? dictionaries[locale][key] ?? en[key];
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>
     name in params ? String(params[name]) : match

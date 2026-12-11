@@ -15,14 +15,14 @@ export type TranscriptionEngine = 'azure' | 'local' | 'mistral';
 export type ComputeDevice = 'gpu' | 'cpu';
 
 /** Build de whisper.cpp qui exécute un modèle. */
-export type ComputeBackend = 'cuda' | 'vulkan' | 'cpu';
+export type ComputeBackend = 'cuda' | 'vulkan' | 'metal' | 'cpu';
 
 /** Le modèle tient-il dans la mémoire de l'appareil qui l'exécute ? */
 export type MemoryFit = 'ok' | 'tight' | 'tooBig';
 
 export interface GpuInfo {
   name: string;
-  vendor: 'nvidia' | 'amd' | 'intel' | 'other';
+  vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'other';
   /** Mémoire graphique dédiée. */
   memoryBytes: number;
   /** GPU intégré au processeur (AMD ou Intel) : il calcule dans la mémoire vive. */
@@ -88,11 +88,13 @@ function largest(gpus: GpuInfo[]): GpuInfo | undefined {
 
 /**
  * Carte graphique dédiée principale, comme `HardwareProfile::dedicated_gpu` côté Rust : la NVIDIA
- * qui a le plus de mémoire, sinon la carte AMD ou Intel dédiée qui en a le plus.
+ * qui a le plus de mémoire, sinon le GPU d'une puce Apple, sinon la carte AMD ou Intel dédiée qui en
+ * a le plus.
  */
 export function dedicatedGpu(hardware: HardwareProfile): GpuInfo | undefined {
   return (
     largest(hardware.gpus.filter((gpu) => gpu.vendor === 'nvidia')) ??
+    largest(hardware.gpus.filter((gpu) => gpu.vendor === 'apple')) ??
     largest(hardware.gpus.filter((gpu) => (gpu.vendor === 'amd' || gpu.vendor === 'intel') && !gpu.integrated))
   );
 }

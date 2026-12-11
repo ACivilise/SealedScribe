@@ -1,10 +1,12 @@
-//! Capture combinée sous Windows : micro ET son du PC (loopback) en même temps.
+//! Capture combinée : micro ET son du PC (loopback) en même temps.
 //!
 //! Les deux sources ne sont pas mélangées : chacune est ramenée en mono et écrite sur son
 //! propre canal du WAV, micro à gauche et son du PC à droite (voir `dual_channel`). La
 //! transcription s'en sert pour attribuer chaque segment à « moi » ou aux « autres ».
-
-#![cfg(windows)]
+//!
+//! Le micro passe par cpal partout. Le son du PC : WASAPI en mode loopback sous Windows, la
+//! source « .monitor » de PulseAudio sous Linux, un « process tap » Core Audio sous macOS (ces
+//! deux derniers par cpal, voir `audio_devices::system_audio_source`).
 
 use crate::error::{AppError, AppResult};
 use crate::services::audio_devices::{self, RecordingDevices};
@@ -16,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::Stream;
 
+#[cfg(windows)]
 use windows::{
     Win32::Media::Audio::{
         eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
@@ -141,7 +143,6 @@ pub struct CombinedAudioService {
     is_recording: Arc<AtomicBool>,
     current_level: Arc<StdMutex<f32>>,
     recording_thread: Arc<StdMutex<Option<thread::JoinHandle<()>>>>,
-    mic_stream: Arc<StdMutex<Option<Stream>>>,
 }
 
 unsafe impl Send for CombinedAudioService {}
@@ -153,7 +154,6 @@ impl CombinedAudioService {
             is_recording: Arc::new(AtomicBool::new(false)),
             current_level: Arc::new(StdMutex::new(0.0)),
             recording_thread: Arc::new(StdMutex::new(None)),
-            mic_stream: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -219,7 +219,7 @@ impl CombinedAudioService {
     /// Test if combined capture is available
     pub fn test_devices() -> AppResult<bool> {
         // Test microphone
-        let host = cpal::default_host();
+        let host = audio_devices::host();
         let mic_available = host.default_input_device().is_some();
         
         if !mic_available {
@@ -228,7 +228,15 @@ impl CombinedAudioService {
         }
         eprintln!("✓ Microphone available");
 
+        #[cfg(not(windows))]
+        {
+            audio_devices::system_audio_source(None)?;
+            eprintln!("✓ System audio loopback available");
+            Ok(true)
+        }
+
         // Test loopback (via WASAPI)
+        #[cfg(windows)]
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_err() && hr != windows::Win32::Foundation::CO_E_ALREADYINITIALIZED {
@@ -349,6 +357,14 @@ fn run_combined_capture(
     Ok(())
 }
 
+/// Source alimentée par un flux cpal.
+#[derive(Clone, Copy)]
+enum Source {
+    Microphone,
+    #[cfg(not(windows))]
+    System,
+}
+
 /// Capture microphone audio
 fn capture_microphone(
     mixer: Arc<StdMutex<AudioMixer>>,
@@ -357,59 +373,43 @@ fn capture_microphone(
     input_device: Option<String>,
 ) -> AppResult<()> {
     let device = audio_devices::input_device(input_device.as_deref())?;
-
     let config = device.default_input_config()
         .map_err(|e| AppError::AudioError(format!("Failed to get mic config: {}", e)))?;
+    capture_cpal(device, config, Source::Microphone, mixer, is_recording, target_sample_rate)
+}
 
+/// Lit un flux d'entrée cpal jusqu'à la fin de l'enregistrement et range ses paquets, en mono
+/// 48 kHz, dans la file de `source`.
+fn capture_cpal(
+    device: cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    source: Source,
+    mixer: Arc<StdMutex<AudioMixer>>,
+    is_recording: Arc<AtomicBool>,
+    target_sample_rate: u32,
+) -> AppResult<()> {
     let source_sample_rate = config.sample_rate();
     let source_channels = config.channels() as usize;
-    
-    eprintln!("Microphone: {}Hz, {} channels", source_sample_rate, source_channels);
+    let label = match source {
+        Source::Microphone => "Microphone",
+        #[cfg(not(windows))]
+        Source::System => "System audio",
+    };
+    eprintln!("{label}: {}Hz, {} channels, {:?}", source_sample_rate, source_channels, config.sample_format());
 
-    // Calculate resampling ratio if needed
     let resample_ratio = target_sample_rate as f64 / source_sample_rate as f64;
-
-    let mixer_clone = Arc::clone(&mixer);
-    let is_rec = Arc::clone(&is_recording);
-
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            device.build_input_stream(
-                config.config(),
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    if !is_rec.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    process_mic_samples(data, source_channels, resample_ratio, &mixer_clone);
-                },
-                |err| eprintln!("Mic stream error: {}", err),
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            device.build_input_stream(
-                config.config(),
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    if !is_rec.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    // Convert to f32
-                    let float_data: Vec<f32> = data.iter()
-                        .map(|&s| s as f32 / i16::MAX as f32)
-                        .collect();
-                    process_mic_samples(&float_data, source_channels, resample_ratio, &mixer_clone);
-                },
-                |err| eprintln!("Mic stream error: {}", err),
-                None,
-            )
-        }
-        _ => {
-            return Err(AppError::AudioError("Unsupported mic format".to_string()));
-        }
-    }.map_err(|e| AppError::AudioError(format!("Failed to build mic stream: {}", e)))?;
+        cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, source, source_channels, resample_ratio, &mixer, &is_recording),
+        cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, source, source_channels, resample_ratio, &mixer, &is_recording),
+        cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, source, source_channels, resample_ratio, &mixer, &is_recording),
+        cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, source, source_channels, resample_ratio, &mixer, &is_recording),
+        cpal::SampleFormat::U8 => build_stream::<u8>(&device, &config, source, source_channels, resample_ratio, &mixer, &is_recording),
+        other => return Err(AppError::AudioError(format!("Unsupported {label} format: {other:?}"))),
+    }
+    .map_err(|e| AppError::AudioError(format!("Failed to build {label} stream: {}", e)))?;
 
     stream.play()
-        .map_err(|e| AppError::AudioError(format!("Failed to start mic stream: {}", e)))?;
+        .map_err(|e| AppError::AudioError(format!("Failed to start {label} stream: {}", e)))?;
 
     // Keep stream alive while recording
     while is_recording.load(Ordering::SeqCst) {
@@ -420,20 +420,78 @@ fn capture_microphone(
     Ok(())
 }
 
-/// Ramène un paquet du micro en mono 48 kHz et l'ajoute à sa file d'attente.
-fn process_mic_samples(
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    source: Source,
+    source_channels: usize,
+    resample_ratio: f64,
+    mixer: &Arc<StdMutex<AudioMixer>>,
+    is_recording: &Arc<AtomicBool>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let mixer = Arc::clone(mixer);
+    let is_rec = Arc::clone(is_recording);
+    device.build_input_stream(
+        config.config(),
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            if !is_rec.load(Ordering::SeqCst) {
+                return;
+            }
+            let samples: Vec<f32> = data.iter().map(|&s| s.to_sample::<f32>()).collect();
+            push_samples(&samples, source, source_channels, resample_ratio, &mixer);
+        },
+        |err| eprintln!("Audio stream error: {}", err),
+        None,
+    )
+}
+
+/// Ramène un paquet en mono 48 kHz et l'ajoute à la file de sa source.
+fn push_samples(
     data: &[f32],
+    source: Source,
     source_channels: usize,
     resample_ratio: f64,
     mixer: &Arc<StdMutex<AudioMixer>>,
 ) {
     let mono = to_mono(data, source_channels, resample_ratio);
     if let Ok(mut mix) = mixer.lock() {
-        mix.microphone.push(&mono);
+        match source {
+            Source::Microphone => mix.microphone.push(&mono),
+            #[cfg(not(windows))]
+            Source::System => mix.system.push(&mono),
+        }
     }
 }
 
+/// Ramène un paquet du micro en mono 48 kHz et l'ajoute à sa file d'attente.
+#[cfg(test)]
+fn process_mic_samples(
+    data: &[f32],
+    source_channels: usize,
+    resample_ratio: f64,
+    mixer: &Arc<StdMutex<AudioMixer>>,
+) {
+    push_samples(data, Source::Microphone, source_channels, resample_ratio, mixer);
+}
+
+/// Capture du son du PC par cpal (Linux, macOS).
+#[cfg(not(windows))]
+fn capture_loopback(
+    mixer: Arc<StdMutex<AudioMixer>>,
+    is_recording: Arc<AtomicBool>,
+    target_sample_rate: u32,
+    output_device: Option<String>,
+) -> AppResult<()> {
+    let (device, config) = audio_devices::system_audio_source(output_device.as_deref())?;
+    capture_cpal(device, config, Source::System, mixer, is_recording, target_sample_rate)
+}
+
 /// Capture loopback (system) audio
+#[cfg(windows)]
 fn capture_loopback(
     mixer: Arc<StdMutex<AudioMixer>>,
     is_recording: Arc<AtomicBool>,
@@ -454,6 +512,7 @@ fn capture_loopback(
 }
 
 /// Loopback capture implementation
+#[cfg(windows)]
 unsafe fn capture_loopback_impl(
     mixer: Arc<StdMutex<AudioMixer>>,
     is_recording: Arc<AtomicBool>,
@@ -554,6 +613,7 @@ unsafe fn capture_loopback_impl(
 }
 
 /// Convert raw audio data to float samples
+#[cfg(windows)]
 unsafe fn convert_to_float(
     data_ptr: *const u8,
     frames: usize,
@@ -592,6 +652,7 @@ unsafe fn convert_to_float(
 }
 
 /// Check if format is floating point
+#[cfg(windows)]
 unsafe fn is_float_format(format_tag: u16, cb_size: u16, format_ptr: *const WAVEFORMATEX) -> bool {
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
@@ -632,6 +693,46 @@ mod tests {
         buffer.take_into(n, &mut out);
         assert_eq!(out.len(), n, "un tour rend toujours le nombre demandé");
         out
+    }
+
+    /// Essai réel sous Linux : une note jouée sur la sortie par défaut (`paplay`) doit arriver sur
+    /// le canal droit du WAV, par la source « .monitor » de PulseAudio ou PipeWire.
+    /// `cargo test pc_sound_reaches_the_right_channel -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "joue un son et enregistre le PC"]
+    fn pc_sound_reaches_the_right_channel() {
+        let dir = std::env::temp_dir().join(format!("meetscribe-test-loopback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = dir.join("la440.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&tone, spec).unwrap();
+        for i in 0..SAMPLE_RATE * 3 {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            writer.write_sample(((t * 440.0 * std::f32::consts::TAU).sin() * 0.5 * i16::MAX as f32) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let recording = dir.join("enregistrement.wav");
+        let service = CombinedAudioService::new();
+        service.start_recording(recording.to_string_lossy().into_owned(), RecordingDevices::default()).unwrap();
+        thread::sleep(Duration::from_millis(800));
+        let played = std::process::Command::new("paplay").arg(&tone).status().expect("paplay introuvable");
+        assert!(played.success());
+        thread::sleep(Duration::from_millis(300));
+        service.stop_recording().unwrap();
+
+        let mut reader = hound::WavReader::open(&recording).unwrap();
+        assert_eq!(reader.spec().channels, 2);
+        let samples: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+        let rms = |channel: usize| {
+            let values: Vec<f64> = samples.iter().skip(channel).step_by(2).map(|&s| s as f64 / i16::MAX as f64).collect();
+            (values.iter().map(|v| v * v).sum::<f64>() / values.len().max(1) as f64).sqrt()
+        };
+        let (left, right) = (rms(0), rms(1));
+        println!("{} trames ; RMS micro (gauche) {left:.4}, son du PC (droite) {right:.4}", samples.len() / 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(right > 0.05, "la note jouée doit être sur le canal droit (RMS {right:.4})");
     }
 
     #[test]

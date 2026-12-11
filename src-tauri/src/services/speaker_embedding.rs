@@ -125,6 +125,15 @@ struct Api {
     destroy_embedding: DestroyEmbedding,
 }
 
+/// ONNX Runtime livré avec sherpa-onnx, chargé d'abord depuis son propre chemin.
+const ONNX_RUNTIME_LIB: &str = if cfg!(windows) {
+    "onnxruntime.dll"
+} else if cfg!(target_os = "macos") {
+    "libonnxruntime.dylib"
+} else {
+    "libonnxruntime.so"
+};
+
 pub struct EmbeddingExtractor {
     api: Api,
     extractor: *const c_void,
@@ -137,7 +146,7 @@ pub struct EmbeddingExtractor {
 impl EmbeddingExtractor {
     pub fn load(library_path: &Path, model_path: &Path, num_threads: i32) -> AppResult<Self> {
         let library_path = absolute_windows_path(library_path)?;
-        let runtime_path = library_path.with_file_name("onnxruntime.dll");
+        let runtime_path = library_path.with_file_name(ONNX_RUNTIME_LIB);
         let runtime = if runtime_path.is_file() { Some(open(&runtime_path)?) } else { None };
         let library = open(&library_path)?;
         // SAFETY: les signatures reprennent celles de c-api.h (sherpa-onnx v2.0.1).

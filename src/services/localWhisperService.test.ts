@@ -27,6 +27,11 @@ describe('dedicatedGpu', () => {
     expect(dedicatedGpu(hardware([uhd, amd]))?.name).toBe('AMD Radeon RX 7600');
     expect(dedicatedGpu(hardware([uhd]))).toBeUndefined();
   });
+
+  it('sur Mac, prend le GPU de la puce Apple', () => {
+    const m2 = { name: 'Apple M2 GPU', vendor: 'apple', memoryBytes: 10e9, integrated: false } as const;
+    expect(dedicatedGpu(hardware([m2]))?.name).toBe('Apple M2 GPU');
+  });
 });
 
 describe('integratedGpu', () => {

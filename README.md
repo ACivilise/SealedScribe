@@ -2,8 +2,9 @@
 
 **English** · [Français](README.fr.md)
 
-A Windows desktop app to record your meetings, transcribe them on your PC or with a cloud service, see who
-said what, and get an AI summary.
+A desktop app for Windows, Linux and macOS to record your meetings, transcribe them on your PC or with a
+cloud service, see who said what, and get an AI summary. The Linux and macOS versions are new and less
+tested than the Windows one.
 
 > [!WARNING]
 > **SealedScribe is provided "as is", without any warranty, and the author accepts no liability for its
@@ -21,8 +22,9 @@ React + Tailwind interface, Rust backend, put together with Tauri 3 (alpha).
 
 - **Recording** of the microphone, the PC sound, or both at once, from the window or from the
   notification area icon. Stops automatically after 5 minutes of silence or when the PC goes to sleep.
-- **Local transcription** with whisper.cpp, on an NVIDIA graphics card (CUDA) or on the processor, with
-  a model chosen to fit the hardware. The audio never leaves the PC. **Azure Speech** or
+- **Local transcription** with whisper.cpp, on the graphics card (CUDA for NVIDIA on Windows, Vulkan for
+  AMD and Intel cards and on Linux, Metal on Apple chips) or on the processor, with a model chosen to fit
+  the hardware. Any Whisper model in ggml format can also be added from its Hugging Face link. The audio never leaves the PC. **Azure Speech** or
   **Mistral AI (Voxtral)** transcription as alternatives.
 - **Who is speaking.** In a combined recording, each passage is attributed to "Me" or "Others"; speaker
   separation (sherpa-onnx) tells each remote participant apart. Names can be edited in the meeting page.
@@ -36,7 +38,7 @@ React + Tailwind interface, Rust backend, put together with Tauri 3 (alpha).
 - **Background processing**: a transcription goes on with the window closed, resumes after an
   interruption, keeps the PC awake and can shut it down at the end.
 - French or English interface, nine skins (Cassette, Classic, Terminal, Newspaper, Glacier, Slate, Neon,
-  Pirate, Monochrome) in a light or dark theme, start with Windows, optional Microsoft sign-in.
+  Pirate, Monochrome) in a light or dark theme, start at login, optional Microsoft sign-in.
 
 Every version is described in the [CHANGELOG](CHANGELOG.md) (in French), also shown in the app
 ("What's new" button in the header).
@@ -52,12 +54,36 @@ banner offers each new version, and only installs an update signed with the proj
 Requirements:
 
 - Windows 10 or 11, 64-bit, with the WebView2 runtime (included in Windows 11);
-- for local transcription on the graphics card: an NVIDIA card with driver 527 or later. Without one,
-  local transcription runs on the processor, more slowly;
+- for local transcription on the graphics card: an NVIDIA card with driver 527 or later, or an AMD or Intel
+  card (Vulkan, provided by the graphics driver). Without one, local transcription runs on the processor,
+  more slowly;
 - for the Azure features: your own Azure Speech and Azure AI (Foundry) resources;
 - for Mistral AI: an API key created on `console.mistral.ai` (one key for both transcription and summary);
 - for summaries on the PC: Ollama (or LM Studio, llama-server) with a model already installed, for example
   `ollama pull qwen3:4b`. SealedScribe does not download these models.
+
+### Linux
+
+`SealedScribe_X.Y.Z_amd64.AppImage` (updates itself like the Windows version) or
+`SealedScribe_X.Y.Z_amd64.deb` (Debian, Ubuntu; no automatic update), in the same releases. Built on
+Ubuntu 22.04: any x86-64 distribution at least as recent should do.
+
+- PC sound is captured through PulseAudio or PipeWire (with `pipewire-pulse`, the default on current
+  distributions): the "monitor" of the chosen audio output.
+- Keys are stored in the system keyring (Secret Service: GNOME Keyring, KWallet).
+- Local transcription uses the graphics card through Vulkan (NVIDIA proprietary driver, Mesa for AMD and
+  Intel), otherwise the processor.
+- Keeping the PC awake and shutting it down at the end go through systemd (`systemd-inhibit`, `shutdown`).
+
+### macOS (Apple chips)
+
+`SealedScribe_X.Y.Z_aarch64.dmg`, in the same releases; macOS 13.3 or later, macOS 14.6 or later to
+record the sound of the other participants. Intel Macs are not supported.
+
+The app is not signed with an Apple certificate nor notarized (that requires a paid Apple developer
+account): on first launch, macOS refuses to open it. Open it anyway from System Settings > Privacy &
+Security ("Open Anyway"), once. macOS then asks for access to the microphone and to system audio
+recording. Local transcription runs on the chip's graphics cores (Metal).
 
 ## Code signing policy
 
@@ -88,8 +114,8 @@ Everything is set in the **Settings** window, and nothing is required to record.
 | Transcription | Engine (local model, Azure Speech or Mistral AI); local: model choice and engine installation; Azure Speech: key and region; Mistral: key and Voxtral model; speaker separation |
 | AI summary | Engine (Azure AI, Mistral AI, Ollama or a local OpenAI-compatible server); Azure: endpoint, deployment name and key; Mistral: key and model; local: server address and model |
 
-- **Azure and Mistral keys** are stored in the Windows Credential Manager and read only by the Rust
-  backend; they are never compiled into the interface. The Mistral key is used for both transcription and
+- **Azure and Mistral keys** are stored in the Windows Credential Manager (the system keyring on Linux and
+  macOS) and read only by the Rust backend; they are never compiled into the interface. The Mistral key is used for both transcription and
   summary.
 - **Mistral AI** is called directly (`https://api.mistral.ai/v1`). Transcription: `voxtral-mini-latest` by
   default, audio sent in parts of about 10 minutes (progress, resume and stop after the current part, like
@@ -121,7 +147,7 @@ name, so that existing data is kept:
 | Meetings, transcripts, summaries, tags, prompts, vocabulary lists | Built-in browser storage: `%LOCALAPPDATA%\com.meetscribe.app\EBWebView` |
 | Preferences | `%APPDATA%\meetscribe\preferences.json` |
 | Local transcription engine and models | `%LOCALAPPDATA%\MeetScribe\whisper` |
-| Azure and Mistral keys | Windows Credential Manager |
+| Azure and Mistral keys | Windows Credential Manager (Linux: Secret Service keyring; macOS: Keychain) |
 
 **Off the PC**, depending on the settings:
 

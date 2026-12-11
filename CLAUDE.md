@@ -16,7 +16,14 @@ de production. L'historique jusqu'à la v0.4.2 est dans le dépôt privé archiv
 Conséquences pour les choix techniques :
 - Versions alpha / beta / `next` acceptées (ex. Tauri 3 alpha) si elles apportent quelque chose.
 - Drapeaux expérimentaux ou non supportés acceptés (ex. arguments WebView2 `--enable-features=...`).
-- Pas besoin de compatibilité multi-OS ni de rétrocompatibilité des données.
+- Pas besoin de rétrocompatibilité des données.
+- Windows d'abord ; versions Linux (x64) et macOS (puces Apple) depuis la 0.7, testées surtout par la CI
+  (l'auteur n'a pas de Mac, un collègue le teste) : le code propre à un OS passe par `cfg`, et chaque
+  fonction Windows a son équivalent ou son repli (son du PC : `audio_devices::system_audio_source` ;
+  whisper.cpp et sherpa-onnx : constantes par OS de `local_whisper.rs`, builds Linux et macOS de
+  whisper.cpp faits par `.github/workflows/whisper-unix.yml` ; veille et extinction : `power.rs`,
+  `shutdown.rs` ; matériel : `hardware.rs` ; textes qui nomment Windows : `src/i18n/platform.ts`).
+  Tests Rust sous Linux : Ubuntu de WSL (`Ubuntu-24.04`), sur une copie du dépôt hors de `/mnt/c`.
 - Signature Windows : uniquement des voies gratuites, pas de certificat payant. Voie retenue : la version
   Microsoft Store (paquet MSIX, signé par Microsoft à la publication). SignPath Foundation a refusé le
   2026-11-25 (projet trop jeune) : à redemander plus tard, mise en place dans `.signpath/README.md`.
@@ -40,8 +47,9 @@ Conséquences pour les choix techniques :
   gardé par `src/lib/releaseNotes.test.ts`, qui exige aussi que sa dernière version soit celle de
   `package.json`, `src-tauri/tauri.conf.json` et `src-tauri/Cargo.toml`.
 - Les releases sont construites par `.github/workflows/release.yml` à chaque tag `vX.Y.Z`, sur les machines
-  Windows de GitHub (exigence de SignPath), et publiées dans les GitHub Releases du dépôt public (installeur
-  NSIS, `latest.json`). Le paquet MSIX du même run reste dans ses artefacts : il est soumis à la main dans
+  de GitHub (Windows pour l'exe, exigence de SignPath ; Ubuntu 22.04 pour l'AppImage et le .deb ; macOS
+  pour le .dmg, signé ad hoc, sans notarisation), et publiées dans les GitHub Releases du dépôt public
+  (installeur NSIS, paquets Linux et macOS, `latest.json` pour les trois systèmes). Le paquet MSIX du même run reste dans ses artefacts : il est soumis à la main dans
   l'Espace partenaires, puis certifié par Microsoft (quelques heures à 3 jours ouvrés).
   `package-lock.json` et `src-tauri/Cargo.lock` sont versionnés : le build utilise `--locked`, donc une
   montée de version les met à jour aussi.

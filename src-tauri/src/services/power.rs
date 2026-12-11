@@ -8,6 +8,10 @@
 //!
 //! Les valeurs d'origine du capot sont sauvegardées dans un fichier avant modification et
 //! restaurées à la fin du dernier job, ou au démarrage suivant si l'application a planté.
+//!
+//! Linux : `systemd-inhibit` bloque la veille, l'inactivité et le capot tant qu'il tourne.
+//! macOS : `caffeinate` bloque la veille par inactivité (le capot fermé endort quand même un Mac
+//! sans écran externe). Les deux s'arrêtent seuls si SealedScribe disparaît.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -26,6 +30,8 @@ struct State {
     active: usize,
     #[cfg(windows)]
     request: Option<windows::Win32::Foundation::HANDLE>,
+    #[cfg(not(windows))]
+    inhibitor: Option<std::process::Child>,
 }
 
 // Le HANDLE de la requête n'est manipulé que sous le verrou.
@@ -53,6 +59,10 @@ impl PowerGuard {
             {
                 state.request = win::create_request();
             }
+            #[cfg(not(windows))]
+            {
+                state.inhibitor = unix::inhibit();
+            }
             self.override_lid();
             log::info!("Veille bloquée (capot compris) le temps du traitement");
         }
@@ -69,6 +79,11 @@ impl PowerGuard {
             #[cfg(windows)]
             if let Some(handle) = state.request.take() {
                 win::clear_request(handle);
+            }
+            #[cfg(not(windows))]
+            if let Some(mut child) = state.inhibitor.take() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
             self.restore_lid();
             log::info!("Réglages de veille restaurés");
@@ -119,6 +134,47 @@ impl PowerGuard {
 impl Drop for PowerGuard {
     fn drop(&mut self) {
         self.restore_lid();
+    }
+}
+
+#[cfg(not(windows))]
+mod unix {
+    use std::process::{Child, Command, Stdio};
+
+    /// Commande qui garde le système éveillé tant qu'elle tourne, et s'arrête d'elle-même quand le
+    /// processus `pid` (SealedScribe) disparaît.
+    pub(super) fn inhibit_command(pid: u32) -> Command {
+        let pid = pid.to_string();
+        if cfg!(target_os = "macos") {
+            let mut command = Command::new("caffeinate");
+            command.args(["-i", "-m", "-s", "-w", &pid]);
+            command
+        } else {
+            let mut command = Command::new("systemd-inhibit");
+            command.args([
+                "--what=sleep:idle:handle-lid-switch",
+                "--who=SealedScribe",
+                "--why=Transcription en cours",
+                "--mode=block",
+                "tail",
+                &format!("--pid={pid}"),
+                "-f",
+                "/dev/null",
+            ]);
+            command
+        }
+    }
+
+    pub fn inhibit() -> Option<Child> {
+        let mut command = inhibit_command(std::process::id());
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        match command.spawn() {
+            Ok(child) => Some(child),
+            Err(e) => {
+                log::warn!("Blocage de la veille impossible ({:?}) : {e}", command.get_program());
+                None
+            }
+        }
     }
 }
 
@@ -269,6 +325,21 @@ mod tests {
         let dir = TempDir::new();
         let guard = PowerGuard::new(dir.0.join("lid_backup.json"));
         assert!(guard.read_backup().is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_inhibitor_follows_the_app_process() {
+        let command = unix::inhibit_command(4242);
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(command.get_program(), "caffeinate");
+            assert!(args.ends_with(&["-w".into(), "4242".into()]), "{args:?}");
+        } else {
+            assert_eq!(command.get_program(), "systemd-inhibit");
+            assert!(args[0].contains("handle-lid-switch"), "{args:?}");
+            assert!(args.contains(&"--pid=4242".to_string()), "{args:?}");
+        }
     }
 
     #[test]

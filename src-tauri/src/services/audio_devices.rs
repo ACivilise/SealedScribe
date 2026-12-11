@@ -1,10 +1,15 @@
 //! Périphériques proposés à l'enregistrement : les micros (entrées) et les sorties audio dont
 //! on capte le son (loopback).
 //!
-//! Un périphérique est désigné par l'identifiant de son point de terminaison Windows (celui que
-//! rend `IMMDevice::GetId`, et cpal sous WASAPI) : il ne change pas quand on débranche puis
-//! rebranche le périphérique, et `IMMDeviceEnumerator::GetDevice` le retrouve pour la capture
-//! du son du PC. Aucun identifiant : le périphérique par défaut de Windows.
+//! Un périphérique est désigné par l'identifiant que lui donne cpal ; aucun identifiant : le
+//! périphérique par défaut du système.
+//! - Windows : identifiant du point de terminaison (`IMMDevice::GetId`). Il ne change pas quand on
+//!   débranche puis rebranche le périphérique, et `IMMDeviceEnumerator::GetDevice` le retrouve
+//!   pour la capture du son du PC.
+//! - Linux : nom de la source ou de la sortie PulseAudio (PipeWire le sert aussi). Le son d'une
+//!   sortie se capte par la source `<nom de la sortie>.monitor`, masquée de la liste des micros.
+//! - macOS : identifiant Core Audio ; cpal capte le son d'une sortie (macOS 14.6 et plus) en
+//!   ouvrant une entrée sur elle.
 //!
 //! cpal initialise COM en STA sur le thread qui l'appelle : ces fonctions tournent sur un
 //! thread dédié (`spawn_blocking`, threads de capture), jamais sur un thread de tokio où un
@@ -42,12 +47,41 @@ fn device_id(device: &cpal::Device) -> Option<String> {
     device.id().ok().map(|id| id.id().to_string())
 }
 
+/// Suffixe des sources PulseAudio qui rendent le son d'une sortie.
+#[cfg(target_os = "linux")]
+const MONITOR_SUFFIX: &str = ".monitor";
+
+/// Hôte audio de cpal. Linux : PulseAudio (ou PipeWire par pipewire-pulse), le seul qui donne le
+/// son du PC ; ALSA à défaut. Ailleurs : celui par défaut (WASAPI, Core Audio).
+pub fn host() -> cpal::Host {
+    #[cfg(target_os = "linux")]
+    if let Ok(host) = cpal::host_from_id(cpal::HostId::PulseAudio) {
+        return host;
+    }
+    cpal::default_host()
+}
+
+/// Micro à proposer : pas les sources PulseAudio qui rendent le son d'une sortie.
+fn is_microphone(device: &cpal::Device) -> bool {
+    #[cfg(target_os = "linux")]
+    if device_id(device).is_some_and(|id| id.ends_with(MONITOR_SUFFIX)) {
+        return false;
+    }
+    let _ = device;
+    true
+}
+
+fn input_devices(host: &cpal::Host) -> AppResult<impl Iterator<Item = cpal::Device>> {
+    Ok(host
+        .input_devices()
+        .map_err(|e| AppError::AudioError(format!("Liste des micros indisponible : {e}")))?
+        .filter(is_microphone))
+}
+
 /// Micros et sorties audio actifs (l'interface les trie par nom, accents compris).
 pub fn list() -> AppResult<AudioDevices> {
-    let host = cpal::default_host();
-    let inputs = host
-        .input_devices()
-        .map_err(|e| AppError::AudioError(format!("Liste des micros indisponible : {e}")))?;
+    let host = host();
+    let inputs = input_devices(&host)?;
     let outputs = host
         .output_devices()
         .map_err(|e| AppError::AudioError(format!("Liste des sorties audio indisponible : {e}")))?;
@@ -71,16 +105,69 @@ fn describe(devices: impl Iterator<Item = cpal::Device>, default_id: Option<&str
 
 /// Micro choisi, ou celui par défaut.
 pub fn input_device(id: Option<&str>) -> AppResult<cpal::Device> {
-    let host = cpal::default_host();
+    let host = host();
     let Some(id) = id else {
         return host
             .default_input_device()
             .ok_or_else(|| AppError::AudioError("Aucun micro n'est branché".to_string()));
     };
-    host.input_devices()
-        .map_err(|e| AppError::AudioError(format!("Liste des micros indisponible : {e}")))?
+    input_devices(&host)?
         .find(|device| device_id(device).as_deref() == Some(id))
         .ok_or_else(|| AppError::AudioError(MISSING_INPUT.to_string()))
+}
+
+/// Sortie audio choisie, ou celle par défaut.
+#[cfg(not(windows))]
+fn output_device(host: &cpal::Host, id: Option<&str>) -> AppResult<cpal::Device> {
+    let Some(id) = id else {
+        return host
+            .default_output_device()
+            .ok_or_else(|| AppError::AudioError("Aucune sortie audio".to_string()));
+    };
+    host.output_devices()
+        .map_err(|e| AppError::AudioError(format!("Liste des sorties audio indisponible : {e}")))?
+        .find(|device| device_id(device).as_deref() == Some(id))
+        .ok_or_else(|| AppError::AudioError(MISSING_OUTPUT.to_string()))
+}
+
+/// Entrée cpal qui rend le son d'une sortie audio (celle choisie, ou celle par défaut), et le
+/// format à lui demander.
+///
+/// Linux : la source PulseAudio `<sortie>.monitor`. macOS : la sortie elle-même, sur laquelle cpal
+/// ouvre une entrée par un « process tap » (macOS 14.6 et plus, autorisation « Enregistrement
+/// audio du système » demandée au premier enregistrement).
+#[cfg(not(windows))]
+pub fn system_audio_source(output: Option<&str>) -> AppResult<(cpal::Device, cpal::SupportedStreamConfig)> {
+    let host = host();
+    let output = output_device(&host, output)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let sink = device_id(&output).ok_or_else(|| AppError::AudioError(MISSING_OUTPUT.to_string()))?;
+        let monitor = format!("{sink}{MONITOR_SUFFIX}");
+        let source = host
+            .input_devices()
+            .map_err(|e| AppError::AudioError(format!("Liste des entrées audio indisponible : {e}")))?
+            .find(|device| device_id(device).as_deref() == Some(monitor.as_str()))
+            .ok_or_else(|| {
+                AppError::AudioError(
+                    "Le son du PC n'est pas accessible : PulseAudio ou PipeWire (pipewire-pulse) est nécessaire."
+                        .to_string(),
+                )
+            })?;
+        let config = source
+            .default_input_config()
+            .map_err(|e| AppError::AudioError(format!("Format du son du PC illisible : {e}")))?;
+        Ok((source, config))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let config = output
+            .default_output_config()
+            .map_err(|e| AppError::AudioError(format!("Format du son du PC illisible : {e}")))?;
+        Ok((output, config))
+    }
 }
 
 const MISSING_INPUT: &str = "Le micro choisi n'est plus branché : choisissez-en un autre dans l'onglet Enregistrer.";
@@ -94,7 +181,7 @@ pub fn check_available(devices: &RecordingDevices) -> AppResult<()> {
         input_device(Some(id))?;
     }
     if let Some(id) = devices.output.as_deref() {
-        let found = cpal::default_host()
+        let found = host()
             .output_devices()
             .map_err(|e| AppError::AudioError(format!("Liste des sorties audio indisponible : {e}")))?
             .any(|device| device_id(&device).as_deref() == Some(id));

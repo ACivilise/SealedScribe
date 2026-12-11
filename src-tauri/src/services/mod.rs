@@ -24,7 +24,6 @@ pub mod shutdown;
 #[cfg(windows)]
 pub mod wasapi_loopback;
 
-#[cfg(windows)]
 pub mod combined_audio;
 
 pub use audio::AudioRecordingService;
@@ -38,6 +37,3 @@ pub use local_whisper::LocalWhisperService;
 
 #[cfg(windows)]
 pub use wasapi_loopback::WasapiLoopbackService;
-
-#[cfg(windows)]
-pub use combined_audio::CombinedAudioService;

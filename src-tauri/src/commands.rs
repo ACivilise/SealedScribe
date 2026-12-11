@@ -859,7 +859,8 @@ mod tests {
 
     #[test]
     fn file_label_is_the_file_name() {
-        assert_eq!(file_label("C:\\rec\\reunion.wav"), "reunion.wav");
+        let path: std::path::PathBuf = ["rec", "reunion.wav"].iter().collect();
+        assert_eq!(file_label(&path.to_string_lossy()), "reunion.wav");
         assert_eq!(file_label("reunion.wav"), "reunion.wav");
     }
 

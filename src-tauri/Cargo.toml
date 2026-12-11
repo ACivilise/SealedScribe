@@ -56,6 +56,11 @@ tar = "0.4"
 libloading = "0.9"
 nalgebra = "0.35"
 
+# Linux : hôte PulseAudio de cpal (client en Rust pur, sert aussi PipeWire par pipewire-pulse). Il
+# présente le son de chaque sortie audio comme une entrée « .monitor » : c'est la capture du son du PC.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", features = ["pulseaudio"] }
+
 # Windows WASAPI loopback capture
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
