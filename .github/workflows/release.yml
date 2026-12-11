@@ -358,6 +358,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
+          # Les artefacts gardent les sous-dossiers du bundle (appimage/, deb/, dmg/, macos/) : à plat.
+          find dist -mindepth 2 -type f -exec mv -t dist {} +
           ls -la dist
           sed -n "/^## ${VERSION//./\\.} /,/^## /{/^## /!p}" CHANGELOG.md > release-notes.md
           test -s release-notes.md
