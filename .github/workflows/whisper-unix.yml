@@ -54,7 +54,8 @@ jobs:
     env:
       WHISPER_VERSION: ${{ inputs.whisper_version }}
       VULKAN_VERSION: 1.4.357.0
-      ZIP: ${{ matrix.zip }}-${{ inputs.whisper_version }}.zip
+      # Pas « ZIP » : la commande zip lit cette variable comme ses options par défaut.
+      ARCHIVE: ${{ matrix.zip }}-${{ inputs.whisper_version }}.zip
 
     steps:
       - name: Vérifier la version demandée
@@ -98,7 +99,8 @@ jobs:
           -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON
           -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build/bin"
           -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build/bin"
-          -DCMAKE_BUILD_RPATH='$ORIGIN'
+          -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+          -DCMAKE_INSTALL_RPATH='$ORIGIN'
           -DGGML_NATIVE=OFF
           -DGGML_BACKEND_DL=ON
           -DGGML_CPU_ALL_VARIANTS=ON
@@ -146,13 +148,13 @@ jobs:
           COMMIT=$(git -C whisper.cpp rev-parse HEAD)
           printf 'whisper.cpp v%s (commit %s), %s\nBuild : %s/%s/actions/runs/%s\n' \
             "$WHISPER_VERSION" "$COMMIT" "$RUNNER_OS $(uname -m)" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > pack/BUILD.txt
-          (cd pack && zip -q -X "../$ZIP" ./*)
-          if [ "$RUNNER_OS" = Linux ]; then SIZE=$(stat -c %s "$ZIP"); SHA=$(sha256sum "$ZIP" | cut -d' ' -f1);
-          else SIZE=$(stat -f %z "$ZIP"); SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1); fi
-          echo "$SHA  $ZIP" > "$ZIP.sha256"
+          (cd pack && zip -q -X "../$ARCHIVE" ./*)
+          if [ "$RUNNER_OS" = Linux ]; then SIZE=$(stat -c %s "$ARCHIVE"); SHA=$(sha256sum "$ARCHIVE" | cut -d' ' -f1);
+          else SIZE=$(stat -f %z "$ARCHIVE"); SHA=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1); fi
+          echo "$SHA  $ARCHIVE" > "$ARCHIVE.sha256"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           {
-            echo "### $ZIP"
+            echo "### $ARCHIVE"
             echo
             echo "| | |"
             echo "|---|---|"
@@ -166,15 +168,15 @@ jobs:
       - name: Attester la provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ env.ZIP }}
+          subject-path: ${{ env.ARCHIVE }}
 
       - name: Garder le zip dans les artefacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.ZIP }}
+          name: ${{ env.ARCHIVE }}
           path: |
-            ${{ env.ZIP }}
-            ${{ env.ZIP }}.sha256
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
           if-no-files-found: error
 
   publish:
