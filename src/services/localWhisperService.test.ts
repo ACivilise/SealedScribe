@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cudaGpu, formatBytes, formatMemory, type HardwareProfile } from './localWhisperService';
+import { dedicatedGpu, formatBytes, formatMemory, integratedGpu, type HardwareProfile } from './localWhisperService';
 
 const hardware = (gpus: HardwareProfile['gpus']): HardwareProfile => ({
   gpus,
@@ -9,18 +9,30 @@ const hardware = (gpus: HardwareProfile['gpus']): HardwareProfile => ({
   avx2: true,
 });
 
-describe('cudaGpu', () => {
-  it('garde la carte NVIDIA qui a le plus de mémoire et ignore les autres marques', () => {
+const uhd = { name: 'Intel(R) UHD Graphics', vendor: 'intel', memoryBytes: 134_217_728, integrated: true } as const;
+
+describe('dedicatedGpu', () => {
+  it('préfère la carte NVIDIA qui a le plus de mémoire', () => {
     const hw = hardware([
-      { name: 'Intel(R) UHD Graphics', vendor: 'intel', memoryBytes: 134_217_728 },
-      { name: 'NVIDIA GeForce RTX 3050 Ti Laptop GPU', vendor: 'nvidia', memoryBytes: 4_157_603_840 },
-      { name: 'NVIDIA eGPU', vendor: 'nvidia', memoryBytes: 12_000_000_000 },
+      uhd,
+      { name: 'AMD Radeon RX 7900', vendor: 'amd', memoryBytes: 24e9, integrated: false },
+      { name: 'NVIDIA GeForce RTX 3050 Ti Laptop GPU', vendor: 'nvidia', memoryBytes: 4_157_603_840, integrated: false },
+      { name: 'NVIDIA eGPU', vendor: 'nvidia', memoryBytes: 12_000_000_000, integrated: false },
     ]);
-    expect(cudaGpu(hw)?.name).toBe('NVIDIA eGPU');
+    expect(dedicatedGpu(hw)?.name).toBe('NVIDIA eGPU');
   });
 
-  it('ne renvoie rien sans carte NVIDIA', () => {
-    expect(cudaGpu(hardware([{ name: 'AMD Radeon', vendor: 'amd', memoryBytes: 8e9 }]))).toBeUndefined();
+  it('sans NVIDIA, prend la carte AMD ou Intel dédiée, jamais un GPU intégré', () => {
+    const amd = { name: 'AMD Radeon RX 7600', vendor: 'amd', memoryBytes: 8e9, integrated: false } as const;
+    expect(dedicatedGpu(hardware([uhd, amd]))?.name).toBe('AMD Radeon RX 7600');
+    expect(dedicatedGpu(hardware([uhd]))).toBeUndefined();
+  });
+});
+
+describe('integratedGpu', () => {
+  it('trouve le GPU intégré', () => {
+    expect(integratedGpu(hardware([uhd]))?.name).toBe('Intel(R) UHD Graphics');
+    expect(integratedGpu(hardware([]))).toBeUndefined();
   });
 });
 

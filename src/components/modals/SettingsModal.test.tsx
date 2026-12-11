@@ -40,7 +40,7 @@ const whisperStatus = {
   loadedModel: null,
   loadedDevice: null,
   hardware: {
-    gpus: [{ name: 'NVIDIA GeForce RTX 3050 Ti Laptop GPU', vendor: 'nvidia', memoryBytes: 4 * 1024 ** 3 }],
+    gpus: [{ name: 'NVIDIA GeForce RTX 3050 Ti Laptop GPU', vendor: 'nvidia', memoryBytes: 4 * 1024 ** 3, integrated: false }],
     totalMemoryBytes: 32 * 1024 ** 3,
     physicalCores: 8,
     logicalCores: 16,

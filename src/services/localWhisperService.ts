@@ -1,6 +1,6 @@
 /**
- * Moteur de transcription local (whisper.cpp) : sur la carte NVIDIA si le modèle y tient,
- * sinon sur le processeur.
+ * Moteur de transcription local (whisper.cpp) : sur la carte NVIDIA si le modèle y tient (CUDA),
+ * sinon sur une carte AMD ou Intel, dédiée ou intégrée (Vulkan), sinon sur le processeur.
  *
  * Les fichiers (programme, modèle, VAD) se téléchargent depuis les Paramètres ;
  * le modèle n'est chargé en mémoire qu'au moment d'une transcription.
@@ -14,6 +14,9 @@ export type TranscriptionEngine = 'azure' | 'local' | 'mistral';
 /** Appareil qui exécute un modèle. */
 export type ComputeDevice = 'gpu' | 'cpu';
 
+/** Build de whisper.cpp qui exécute un modèle. */
+export type ComputeBackend = 'cuda' | 'vulkan' | 'cpu';
+
 /** Le modèle tient-il dans la mémoire de l'appareil qui l'exécute ? */
 export type MemoryFit = 'ok' | 'tight' | 'tooBig';
 
@@ -22,6 +25,8 @@ export interface GpuInfo {
   vendor: 'nvidia' | 'amd' | 'intel' | 'other';
   /** Mémoire graphique dédiée. */
   memoryBytes: number;
+  /** GPU intégré au processeur (AMD ou Intel) : il calcule dans la mémoire vive. */
+  integrated: boolean;
 }
 
 /** Capacités de ce PC (détectées par le backend : DXGI, mémoire vive, cœurs). */
@@ -46,6 +51,9 @@ export interface LocalModelStatus {
   memoryBytes: number;
   /** Appareil prévu sur ce PC. */
   device: ComputeDevice;
+  backend: ComputeBackend;
+  /** Carte graphique prévue, telle que Windows la nomme ; `null` sur le processeur. */
+  gpuName: string | null;
   fit: MemoryFit;
   /** Modèle conseillé pour ce PC. */
   recommended: boolean;
@@ -70,11 +78,24 @@ export interface LocalWhisperStatus {
   diarization: ComponentStatus;
 }
 
-/** Carte NVIDIA qui a le plus de mémoire : la seule que le moteur local sait utiliser. */
-export function cudaGpu(hardware: HardwareProfile): GpuInfo | undefined {
-  return hardware.gpus
-    .filter((gpu) => gpu.vendor === 'nvidia')
-    .reduce<GpuInfo | undefined>((best, gpu) => (!best || gpu.memoryBytes > best.memoryBytes ? gpu : best), undefined);
+function largest(gpus: GpuInfo[]): GpuInfo | undefined {
+  return gpus.reduce<GpuInfo | undefined>((best, gpu) => (!best || gpu.memoryBytes > best.memoryBytes ? gpu : best), undefined);
+}
+
+/**
+ * Carte graphique dédiée principale, comme `HardwareProfile::dedicated_gpu` côté Rust : la NVIDIA
+ * qui a le plus de mémoire, sinon la carte AMD ou Intel dédiée qui en a le plus.
+ */
+export function dedicatedGpu(hardware: HardwareProfile): GpuInfo | undefined {
+  return (
+    largest(hardware.gpus.filter((gpu) => gpu.vendor === 'nvidia')) ??
+    largest(hardware.gpus.filter((gpu) => (gpu.vendor === 'amd' || gpu.vendor === 'intel') && !gpu.integrated))
+  );
+}
+
+/** GPU intégré au processeur : il sert quand il n'y a pas de carte dédiée (ou qu'un modèle n'y tient pas). */
+export function integratedGpu(hardware: HardwareProfile): GpuInfo | undefined {
+  return largest(hardware.gpus.filter((gpu) => gpu.integrated));
 }
 
 /**

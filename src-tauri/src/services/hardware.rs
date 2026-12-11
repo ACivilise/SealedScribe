@@ -1,13 +1,17 @@
 //! Capacités de la machine utiles au moteur local : cartes graphiques (DXGI), mémoire vive et
-//! cœurs du processeur. Sert à choisir où tourne un modèle Whisper (carte NVIDIA ou processeur)
+//! cœurs du processeur. Sert à choisir où tourne un modèle Whisper (carte graphique ou processeur)
 //! et à recommander celui qui convient au PC.
 
 use serde::Serialize;
 
 const MB: u64 = 1_000_000;
 
-/// Mémoire graphique laissée au contexte CUDA, à cuBLAS et aux autres applications.
+/// Mémoire graphique laissée au contexte de calcul (CUDA, Vulkan) et aux autres applications.
 const GPU_RESERVED_BYTES: u64 = 700 * MB;
+/// Mémoire dédiée sous laquelle une carte AMD ou Intel est un GPU intégré au processeur : DXGI
+/// ne lui compte que la petite réserve fixée par le BIOS (128 Mo pour un Intel UHD, souvent
+/// 512 Mo pour un AMD Radeon intégré), elle calcule en réalité dans la mémoire vive.
+const INTEGRATED_MAX_DEDICATED_BYTES: u64 = 2_000 * MB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +41,20 @@ pub struct GpuInfo {
     pub vendor: GpuVendor,
     /// Mémoire graphique dédiée, en octets (faible ou nulle pour un GPU intégré).
     pub memory_bytes: u64,
+    /// GPU intégré au processeur (AMD ou Intel) : il calcule dans la mémoire vive.
+    pub integrated: bool,
+}
+
+impl GpuInfo {
+    pub fn new(name: String, vendor: GpuVendor, memory_bytes: u64) -> Self {
+        let integrated = matches!(vendor, GpuVendor::Amd | GpuVendor::Intel) && memory_bytes < INTEGRATED_MAX_DEDICATED_BYTES;
+        Self { name, vendor, memory_bytes, integrated }
+    }
+
+    /// Le modèle tient-il dans la mémoire dédiée, à côté de la réserve ?
+    fn holds(&self, model_memory_bytes: u64) -> bool {
+        model_memory_bytes <= self.memory_bytes.saturating_sub(GPU_RESERVED_BYTES)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +77,16 @@ pub enum Device {
     Cpu,
 }
 
+/// Build de whisper.cpp qui exécute un modèle : CUDA pour les cartes NVIDIA (le plus rapide),
+/// Vulkan pour les cartes AMD et Intel, dédiées ou intégrées.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Cuda,
+    Vulkan,
+    Cpu,
+}
+
 /// Le modèle tient-il dans la mémoire de l'appareil qui l'exécute ?
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +100,21 @@ pub enum Fit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
     pub device: Device,
+    pub backend: Backend,
+    /// Carte qui exécute le modèle (index dans `HardwareProfile::gpus`).
+    pub gpu: Option<usize>,
     pub fit: Fit,
+}
+
+impl Placement {
+    const fn gpu(backend: Backend, index: usize) -> Self {
+        Self {
+            device: Device::Gpu,
+            backend,
+            gpu: Some(index),
+            fit: Fit::Ok,
+        }
+    }
 }
 
 impl HardwareProfile {
@@ -91,26 +133,50 @@ impl HardwareProfile {
         profile
     }
 
-    /// Carte NVIDIA qui a le plus de mémoire : seule cible du build CUDA de whisper.cpp.
-    pub fn cuda_gpu(&self) -> Option<&GpuInfo> {
-        self.gpus
-            .iter()
-            .filter(|gpu| gpu.vendor == GpuVendor::Nvidia)
-            .max_by_key(|gpu| gpu.memory_bytes)
+    /// Carte retenue par `keep` qui a le plus de mémoire, avec son index dans `gpus`.
+    fn largest(&self, keep: impl Fn(&GpuInfo) -> bool) -> Option<(usize, &GpuInfo)> {
+        self.gpus.iter().enumerate().filter(|(_, gpu)| keep(gpu)).max_by_key(|(_, gpu)| gpu.memory_bytes)
     }
 
-    /// Carte NVIDIA si le modèle y tient, sinon processeur et mémoire vive.
+    /// Carte graphique dédiée principale : la NVIDIA qui a le plus de mémoire, sinon la carte AMD
+    /// ou Intel dédiée qui en a le plus. C'est elle qui porte les modèles qui y tiennent.
+    pub fn dedicated_gpu(&self) -> Option<&GpuInfo> {
+        self.largest(|gpu| gpu.vendor == GpuVendor::Nvidia)
+            .or_else(|| self.largest(|gpu| matches!(gpu.vendor, GpuVendor::Amd | GpuVendor::Intel) && !gpu.integrated))
+            .map(|(_, gpu)| gpu)
+    }
+
+    /// Le modèle tient-il dans la carte dédiée principale ? `None` sans carte dédiée.
+    pub fn fits_dedicated_gpu(&self, model_memory_bytes: u64) -> Option<bool> {
+        self.dedicated_gpu().map(|gpu| gpu.holds(model_memory_bytes))
+    }
+
+    /// Où exécuter un modèle, du plus rapide au plus lent :
+    /// 1. la carte NVIDIA (CUDA) s'il tient dans sa mémoire ;
+    /// 2. la carte AMD ou Intel dédiée (Vulkan) s'il tient dans sa mémoire ;
+    /// 3. le GPU intégré (Vulkan), qui calcule dans la mémoire vive : environ 3 fois plus rapide
+    ///    que le processeur sur un Intel UHD de 11e génération ;
+    /// 4. le processeur.
+    ///
+    /// Les GPU intégrés et le processeur laissent au moins la moitié de la mémoire vive au reste du PC.
     pub fn place(&self, model_memory_bytes: u64) -> Placement {
-        if let Some(gpu) = self.cuda_gpu() {
-            if model_memory_bytes <= gpu.memory_bytes.saturating_sub(GPU_RESERVED_BYTES) {
-                return Placement {
-                    device: Device::Gpu,
-                    fit: Fit::Ok,
-                };
+        if let Some((index, gpu)) = self.largest(|gpu| gpu.vendor == GpuVendor::Nvidia) {
+            if gpu.holds(model_memory_bytes) {
+                return Placement::gpu(Backend::Cuda, index);
             }
         }
-        // Processeur : on laisse au moins la moitié de la mémoire vive au reste du PC.
+        if let Some((index, gpu)) = self.largest(|gpu| matches!(gpu.vendor, GpuVendor::Amd | GpuVendor::Intel) && !gpu.integrated) {
+            if gpu.holds(model_memory_bytes) {
+                return Placement::gpu(Backend::Vulkan, index);
+            }
+        }
         let total = self.total_memory_bytes;
+        if let Some((index, _)) = self.largest(|gpu| gpu.integrated) {
+            // Mémoire inconnue : pas de GPU intégré, dont la mémoire est celle du PC.
+            if total > 0 && model_memory_bytes <= total / 2 {
+                return Placement::gpu(Backend::Vulkan, index);
+            }
+        }
         let fit = if total == 0 || model_memory_bytes <= total / 2 {
             Fit::Ok // mémoire inconnue : on ne bloque pas
         } else if model_memory_bytes <= total / 4 * 3 {
@@ -120,6 +186,8 @@ impl HardwareProfile {
         };
         Placement {
             device: Device::Cpu,
+            backend: Backend::Cpu,
+            gpu: None,
             fit,
         }
     }
@@ -161,11 +229,11 @@ mod platform {
                 continue;
             }
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            gpus.push(GpuInfo {
-                name: String::from_utf16_lossy(&desc.Description[..len]).trim().to_string(),
-                vendor: GpuVendor::from_pci_id(desc.VendorId),
-                memory_bytes: desc.DedicatedVideoMemory as u64,
-            });
+            gpus.push(GpuInfo::new(
+                String::from_utf16_lossy(&desc.Description[..len]).trim().to_string(),
+                GpuVendor::from_pci_id(desc.VendorId),
+                desc.DedicatedVideoMemory as u64,
+            ));
         }
         gpus
     }
@@ -221,19 +289,16 @@ pub(crate) mod tests {
 
     const GB: u64 = 1_000_000_000;
 
-    /// Profil de test : une carte NVIDIA (`vram` octets, aucune si 0), `ram` octets de mémoire vive.
+    fn gpu(name: &str, vendor: GpuVendor, memory_bytes: u64) -> GpuInfo {
+        GpuInfo::new(name.to_string(), vendor, memory_bytes)
+    }
+
+    /// Profil de test : un iGPU Intel, une carte NVIDIA (`vram` octets, aucune si 0), `ram`
+    /// octets de mémoire vive.
     pub(crate) fn profile(vram: u64, ram: u64, cores: usize) -> HardwareProfile {
-        let mut gpus = vec![GpuInfo {
-            name: "Intel(R) UHD Graphics".to_string(),
-            vendor: GpuVendor::Intel,
-            memory_bytes: 128 * MB,
-        }];
+        let mut gpus = vec![gpu("Intel(R) UHD Graphics", GpuVendor::Intel, 128 * MB)];
         if vram > 0 {
-            gpus.push(GpuInfo {
-                name: "NVIDIA GeForce RTX".to_string(),
-                vendor: GpuVendor::Nvidia,
-                memory_bytes: vram,
-            });
+            gpus.push(gpu("NVIDIA GeForce RTX", GpuVendor::Nvidia, vram));
         }
         HardwareProfile {
             gpus,
@@ -242,6 +307,11 @@ pub(crate) mod tests {
             logical_cores: cores * 2,
             avx2: true,
         }
+    }
+
+    /// Profil sans carte graphique du tout.
+    fn no_gpu(ram: u64) -> HardwareProfile {
+        HardwareProfile { gpus: Vec::new(), ..profile(0, ram, 8) }
     }
 
     #[test]
@@ -253,39 +323,76 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cuda_gpu_ignores_other_vendors_and_keeps_the_largest() {
+    fn small_amd_and_intel_reserves_are_integrated_gpus() {
+        assert!(gpu("Intel(R) UHD Graphics", GpuVendor::Intel, 128 * MB).integrated);
+        assert!(gpu("AMD Radeon(TM) Graphics", GpuVendor::Amd, 512 * MB).integrated);
+        assert!(!gpu("AMD Radeon RX 7600", GpuVendor::Amd, 8 * GB).integrated);
+        assert!(!gpu("Intel(R) Arc(TM) A770", GpuVendor::Intel, 16 * GB).integrated);
+        assert!(!gpu("NVIDIA GeForce MX450", GpuVendor::Nvidia, 2 * GB - 1).integrated);
+    }
+
+    #[test]
+    fn dedicated_gpu_prefers_nvidia_then_the_largest_dedicated_card() {
         let mut hw = profile(4 * GB, 32 * GB, 8);
-        assert_eq!(hw.cuda_gpu().unwrap().memory_bytes, 4 * GB);
-        hw.gpus.push(GpuInfo {
-            name: "NVIDIA eGPU".to_string(),
-            vendor: GpuVendor::Nvidia,
-            memory_bytes: 12 * GB,
-        });
-        assert_eq!(hw.cuda_gpu().unwrap().name, "NVIDIA eGPU");
-        assert!(profile(0, 32 * GB, 8).cuda_gpu().is_none(), "l'iGPU Intel n'est pas une cible CUDA");
+        assert_eq!(hw.dedicated_gpu().unwrap().memory_bytes, 4 * GB);
+        hw.gpus.push(gpu("NVIDIA eGPU", GpuVendor::Nvidia, 12 * GB));
+        assert_eq!(hw.dedicated_gpu().unwrap().name, "NVIDIA eGPU");
+
+        let mut amd = profile(0, 32 * GB, 8);
+        assert!(amd.dedicated_gpu().is_none(), "un iGPU n'est pas une carte dédiée");
+        amd.gpus.push(gpu("AMD Radeon RX 7600", GpuVendor::Amd, 8 * GB));
+        assert_eq!(amd.dedicated_gpu().unwrap().name, "AMD Radeon RX 7600");
+        assert_eq!(amd.fits_dedicated_gpu(5 * GB), Some(true));
+        assert_eq!(amd.fits_dedicated_gpu(8 * GB), Some(false));
+        assert_eq!(profile(0, 32 * GB, 8).fits_dedicated_gpu(GB), None);
     }
 
     #[test]
-    fn a_model_goes_on_the_gpu_when_it_fits_beside_the_reserve() {
+    fn a_model_goes_on_the_nvidia_card_with_cuda_when_it_fits_beside_the_reserve() {
         let hw = profile(4 * GB, 32 * GB, 8);
-        assert_eq!(hw.place(1_600 * MB).device, Device::Gpu);
-        assert_eq!(hw.place(4 * GB - GPU_RESERVED_BYTES).device, Device::Gpu);
-        // Trop gros pour la carte : processeur, où 32 Go suffisent.
-        let placement = hw.place(3_600 * MB);
-        assert_eq!(placement, Placement { device: Device::Cpu, fit: Fit::Ok });
+        let placement = hw.place(1_600 * MB);
+        assert_eq!(placement, Placement::gpu(Backend::Cuda, 1));
+        assert_eq!(hw.place(4 * GB - GPU_RESERVED_BYTES).backend, Backend::Cuda);
     }
 
     #[test]
-    fn without_nvidia_the_fit_depends_on_the_ram() {
+    fn too_big_for_the_nvidia_card_it_goes_on_the_integrated_gpu() {
+        let hw = profile(4 * GB, 32 * GB, 8);
+        assert_eq!(hw.place(3_600 * MB), Placement::gpu(Backend::Vulkan, 0));
+    }
+
+    #[test]
+    fn amd_and_intel_dedicated_cards_use_vulkan() {
+        let mut hw = profile(0, 32 * GB, 8);
+        hw.gpus.push(gpu("AMD Radeon RX 7600", GpuVendor::Amd, 8 * GB));
+        assert_eq!(hw.place(3 * GB), Placement::gpu(Backend::Vulkan, 1));
+        // Trop gros pour la carte : GPU intégré.
+        assert_eq!(hw.place(9 * GB), Placement::gpu(Backend::Vulkan, 0));
+    }
+
+    #[test]
+    fn the_integrated_gpu_keeps_half_of_the_ram_for_the_pc() {
         let hw = profile(0, 16 * GB, 8);
-        assert_eq!(hw.place(2 * GB), Placement { device: Device::Cpu, fit: Fit::Ok });
+        assert_eq!(hw.place(2 * GB), Placement::gpu(Backend::Vulkan, 0));
+        let placement = hw.place(10 * GB);
+        assert_eq!((placement.device, placement.backend, placement.fit), (Device::Cpu, Backend::Cpu, Fit::Tight));
+    }
+
+    #[test]
+    fn without_gpu_the_fit_depends_on_the_ram() {
+        let hw = no_gpu(16 * GB);
+        assert_eq!(
+            hw.place(2 * GB),
+            Placement { device: Device::Cpu, backend: Backend::Cpu, gpu: None, fit: Fit::Ok }
+        );
         assert_eq!(hw.place(10 * GB).fit, Fit::Tight);
         assert_eq!(hw.place(13 * GB).fit, Fit::TooBig);
     }
 
     #[test]
-    fn unknown_ram_never_blocks_a_model() {
-        assert_eq!(profile(0, 0, 4).place(3 * GB).fit, Fit::Ok);
+    fn unknown_ram_never_blocks_a_model_but_skips_the_integrated_gpu() {
+        let placement = profile(0, 0, 4).place(3 * GB);
+        assert_eq!((placement.device, placement.fit), (Device::Cpu, Fit::Ok));
     }
 
     #[test]
@@ -303,8 +410,10 @@ pub(crate) mod tests {
         let json = serde_json::to_value(profile(4 * GB, 32 * GB, 8)).unwrap();
         assert_eq!(json["gpus"][1]["vendor"], "nvidia");
         assert!(json["gpus"][1]["memoryBytes"].is_number());
+        assert_eq!(json["gpus"][0]["integrated"], true);
         assert!(json["totalMemoryBytes"].is_number());
         assert_eq!(serde_json::to_value(Fit::TooBig).unwrap(), "tooBig");
         assert_eq!(serde_json::to_value(Device::Gpu).unwrap(), "gpu");
+        assert_eq!(serde_json::to_value(Backend::Vulkan).unwrap(), "vulkan");
     }
 }

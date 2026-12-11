@@ -19,7 +19,8 @@ import {
 import { useLocalWhisper } from '../../hooks/useLocalWhisper';
 import {
   DIARIZATION_ID,
-  cudaGpu,
+  dedicatedGpu,
+  integratedGpu,
   formatBytes,
   formatMemory,
   type TranscriptionEngine,
@@ -415,12 +416,13 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
   const selectedModel = localWhisper.status?.models.find((m) => m.id === selectedModelId);
   const selectedModelText = LOCAL_MODEL_TEXT[selectedModelId];
   const modelLoaded = localWhisper.status?.loadedModel === selectedModelId;
-  /** Carte graphique prévue mais whisper.cpp est retombé sur le processeur (DLL CUDA, pilote…). */
+  /** Carte graphique prévue mais whisper.cpp est retombé sur le processeur (DLL, pilote…). */
   const gpuFallback = modelLoaded && selectedModel?.device === 'gpu' && localWhisper.status?.loadedDevice === 'cpu';
   const install = localWhisper.install;
 
   const hardware = localWhisper.status?.hardware;
-  const gpu = hardware ? cudaGpu(hardware) : undefined;
+  const gpu = hardware ? dedicatedGpu(hardware) : undefined;
+  const igpu = hardware ? integratedGpu(hardware) : undefined;
   const hardwareText = !hardware
     ? null
     : gpu
@@ -430,10 +432,16 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
           ram: formatMemory(hardware.totalMemoryBytes, intlLocale),
           cores: hardware.physicalCores,
         })
-      : t('settings.hardwareNoGpu', {
-          ram: formatMemory(hardware.totalMemoryBytes, intlLocale),
-          cores: hardware.physicalCores,
-        });
+      : igpu
+        ? t('settings.hardwareIntegratedGpu', {
+            gpu: igpu.name,
+            ram: formatMemory(hardware.totalMemoryBytes, intlLocale),
+            cores: hardware.physicalCores,
+          })
+        : t('settings.hardwareNoGpu', {
+            ram: formatMemory(hardware.totalMemoryBytes, intlLocale),
+            cores: hardware.physicalCores,
+          });
 
   const handleEngineChange = (value: string) => {
     if (value === 'azure' || value === 'local' || value === 'mistral') {
@@ -836,7 +844,11 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
                             : t('settings.modelMissing', { size: formatBytes(selectedModel.missingBytes, intlLocale) })}
                         </Badge>
                         <Badge variant="outline">
-                          {selectedModel.device === 'gpu' ? t('settings.runsOnGpu') : t('settings.runsOnCpu')}
+                          {selectedModel.device === 'cpu'
+                            ? t('settings.runsOnCpu')
+                            : selectedModel.gpuName
+                              ? t('settings.runsOnNamedGpu', { gpu: selectedModel.gpuName })
+                              : t('settings.runsOnGpu')}
                         </Badge>
                         {selectedModel.fit !== 'ok' && (
                           <Badge variant="warning">

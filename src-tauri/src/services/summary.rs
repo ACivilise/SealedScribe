@@ -29,7 +29,7 @@ use tokio::sync::RwLock;
 
 use crate::error::AppError;
 use crate::models::{SummaryConfig, SummaryResult, UserPreferences};
-use crate::services::hardware::{Device, HardwareProfile};
+use crate::services::hardware::HardwareProfile;
 use crate::services::mistral;
 
 // ============================================================================
@@ -731,8 +731,8 @@ pub struct LocalLlmModel {
     pub name: String,
     /// Taille des poids (Ollama seulement).
     pub size_bytes: Option<u64>,
-    /// Les poids tiennent sur la carte NVIDIA, contexte non compris. `None` : pas de carte
-    /// NVIDIA ou taille inconnue.
+    /// Les poids tiennent sur la carte graphique dédiée, contexte non compris. `None` : pas de
+    /// carte dédiée ou taille inconnue.
     pub fits_gpu: Option<bool>,
 }
 
@@ -783,10 +783,10 @@ fn parse_model_list(server: LocalServer, body: &str) -> Result<Vec<LocalLlmModel
     Ok(models)
 }
 
-/// Les poids tiennent-ils sur la carte NVIDIA (même réserve que pour Whisper) ?
+/// Les poids tiennent-ils sur la carte graphique dédiée (même réserve que pour Whisper) ?
+/// Ollama calcule sur les cartes NVIDIA et AMD ; un GPU intégré n'est pas compté.
 fn fits_gpu(hardware: &HardwareProfile, size_bytes: Option<u64>) -> Option<bool> {
-    hardware.cuda_gpu()?;
-    Some(hardware.place(size_bytes?).device == Device::Gpu)
+    hardware.fits_dedicated_gpu(size_bytes?)
 }
 
 // ============================================================================
@@ -1368,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_fit_needs_an_nvidia_card_and_a_size() {
+    fn gpu_fit_needs_a_dedicated_card_and_a_size() {
         let laptop = profile(4 * GB, 32 * GB, 8);
         assert_eq!(fits_gpu(&laptop, Some(2_500_000_000)), Some(true));
         assert_eq!(fits_gpu(&laptop, Some(5_000_000_000)), Some(false));

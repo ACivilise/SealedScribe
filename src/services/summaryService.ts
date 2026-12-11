@@ -24,7 +24,7 @@ export interface LocalLlmModel {
   name: string;
   /** Taille des poids (Ollama seulement). */
   sizeBytes: number | null;
-  /** Les poids tiennent sur la carte NVIDIA, contexte non compris ; `null` : pas de carte NVIDIA ou taille inconnue. */
+  /** Les poids tiennent sur la carte graphique dédiée, contexte non compris ; `null` : pas de carte dédiée ou taille inconnue. */
   fitsGpu: boolean | null;
 }
 

@@ -1,7 +1,8 @@
 //! Transcription locale avec whisper.cpp (`whisper-server.exe`).
 //!
-//! - Le modèle tourne sur la carte NVIDIA s'il y tient (build CUDA), sinon sur le processeur
-//!   (build CPU) : voir `hardware::HardwareProfile::place`.
+//! - Le modèle tourne sur la carte NVIDIA s'il y tient (build CUDA), sinon sur une carte AMD ou
+//!   Intel, dédiée ou intégrée (build Vulkan), sinon sur le processeur (build CPU) : voir
+//!   `hardware::HardwareProfile::place`.
 //! - Les fichiers (programme, modèle, VAD) sont téléchargés à la demande depuis les Réglages.
 //! - Rien n'est chargé au lancement de SealedScribe : le serveur démarre à la première
 //!   transcription locale et s'arrête après `IDLE_UNLOAD` sans usage.
@@ -12,7 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{TranscriptionResult, TranscriptionSegment};
 use crate::services::audio_prep::{self, TARGET_RATE};
 use crate::services::checkpoint::{Checkpoint, ChunkResult};
-use crate::services::hardware::{Device, Fit, HardwareProfile};
+use crate::services::hardware::{Backend, Device, Fit, HardwareProfile, Placement};
 use crate::services::transcription::{TranscriptionProgressEvent, CANCELLED_MESSAGE, STOPPED_MESSAGE};
 use futures::StreamExt;
 use reqwest::Client;
@@ -90,7 +91,22 @@ const CUDA_SERVER: RemoteFile = RemoteFile {
     },
 };
 
-// Même version, sans CUDA (~8 Mo) : PC sans carte NVIDIA, ou modèle trop gros pour la carte.
+// Même version, compilée avec Vulkan (~19 Mo) par `.github/workflows/whisper-vulkan.yml` :
+// whisper.cpp ne publie pas ce build pour Windows. Cartes AMD et Intel, dédiées ou intégrées ;
+// le pilote graphique fournit vulkan-1.dll.
+const VULKAN_SERVER: RemoteFile = RemoteFile {
+    label: "whisper.cpp (Vulkan)",
+    file_name: "whisper-vulkan-1.9.2-bin-x64.zip",
+    url: "https://github.com/ACivilise/SealedScribe/releases/download/whisper-vulkan-v1.9.2/whisper-vulkan-1.9.2-bin-x64.zip",
+    size: 18_895_192,
+    sha256: "9898339e2f72293902699bbb7f4b68419490365d8d1de71f5c34c49c0e70ab8d",
+    kind: FileKind::ServerZip {
+        dir: "bin-vulkan",
+        marker: ".installed-v1.9.2-vulkan",
+    },
+};
+
+// Même version, sans carte graphique (~8 Mo) : PC sans carte utilisable, ou modèle trop gros.
 const CPU_SERVER: RemoteFile = RemoteFile {
     label: "whisper.cpp (processeur)",
     file_name: "whisper-bin-x64.zip",
@@ -103,10 +119,11 @@ const CPU_SERVER: RemoteFile = RemoteFile {
     },
 };
 
-fn server_for(device: Device) -> &'static RemoteFile {
-    match device {
-        Device::Gpu => &CUDA_SERVER,
-        Device::Cpu => &CPU_SERVER,
+fn server_for(backend: Backend) -> &'static RemoteFile {
+    match backend {
+        Backend::Cuda => &CUDA_SERVER,
+        Backend::Vulkan => &VULKAN_SERVER,
+        Backend::Cpu => &CPU_SERVER,
     }
 }
 
@@ -238,31 +255,76 @@ pub const DEFAULT_MODEL_ID: &str = "large-v3-turbo";
 /// Modèles conseillés sur carte graphique pour une réunion en français, du meilleur au plus léger.
 const GPU_PREFERENCE: [&str; 4] = ["large-v3-turbo", "large-v3-turbo-q5", "medium", "small"];
 
-/// Modèle à conseiller sur ce PC : le meilleur qui tient sur la carte NVIDIA ; sans carte,
-/// turbo q5 si le processeur suit (l'encodeur de large-v3 y coûte cher), sinon small.
+/// Modèle à conseiller sur ce PC : le meilleur qui tient sur une carte dédiée ; sur un GPU
+/// intégré, turbo q5 (il lit ses poids dans la mémoire vive, plus lente que celle d'une carte :
+/// moins de poids, plus de vitesse) ; sans carte, turbo q5 si le processeur suit (l'encodeur
+/// de large-v3 y coûte cher), sinon small.
 fn recommended_model(hw: &HardwareProfile) -> &'static str {
-    let on_gpu = |id: &&str| find_model(id).is_ok_and(|m| hw.place(m.memory_bytes).device == Device::Gpu);
-    if let Some(id) = GPU_PREFERENCE.into_iter().find(on_gpu) {
+    let on_dedicated_gpu = |id: &&str| {
+        find_model(id).is_ok_and(|m| {
+            let placement = hw.place(m.memory_bytes);
+            placement.gpu.is_some_and(|index| !hw.gpus[index].integrated)
+        })
+    };
+    if let Some(id) = GPU_PREFERENCE.into_iter().find(on_dedicated_gpu) {
         return id;
     }
-    if hw.physical_cores >= 6 && hw.avx2 {
+    let q5_on_gpu = find_model("large-v3-turbo-q5").is_ok_and(|m| hw.place(m.memory_bytes).device == Device::Gpu);
+    if q5_on_gpu || (hw.physical_cores >= 6 && hw.avx2) {
         "large-v3-turbo-q5"
     } else {
         "small"
     }
 }
 
-/// Options de calcul de whisper-server : `-ng` interdit la carte graphique.
-fn compute_args(device: Device, hw: &HardwareProfile) -> Vec<String> {
-    match device {
-        Device::Gpu => vec!["-t".into(), GPU_THREADS.to_string()],
-        Device::Cpu => vec!["-t".into(), hw.physical_cores.max(1).to_string(), "-ng".into()],
+/// Options de calcul de whisper-server : `-ng` interdit la carte graphique, `-dev` choisit la
+/// carte Vulkan (`vulkan_device`, son numéro chez Vulkan, qui ne suit pas l'ordre de DXGI).
+fn compute_args(backend: Backend, hw: &HardwareProfile, vulkan_device: Option<usize>) -> Vec<String> {
+    match backend {
+        Backend::Cuda => vec!["-t".into(), GPU_THREADS.to_string()],
+        Backend::Vulkan => {
+            let mut args = vec!["-t".into(), GPU_THREADS.to_string()];
+            if let Some(index) = vulkan_device {
+                args.extend(["-dev".into(), index.to_string()]);
+            }
+            args
+        }
+        Backend::Cpu => vec!["-t".into(), hw.physical_cores.max(1).to_string(), "-ng".into()],
     }
 }
 
+/// Cartes vues par Vulkan, dans son ordre, d'après la sortie de whisper.cpp au démarrage :
+/// « ggml_vulkan: 0 = Intel(R) UHD Graphics (Intel Corporation) | uma: 1 | … ». Le nom du
+/// pilote, entre parenthèses, est retiré.
+fn parse_vulkan_devices(output: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("ggml_vulkan: ") else { continue };
+        let Some((index, rest)) = rest.split_once(" = ") else { continue };
+        let Ok(index) = index.trim().parse::<usize>() else { continue };
+        let described = rest.split(" | ").next().unwrap_or(rest).trim();
+        let name = described.rfind(" (").map_or(described, |end| &described[..end]).trim();
+        if index == devices.len() {
+            devices.push(name.to_string());
+        }
+    }
+    devices
+}
+
+/// Numéro chez Vulkan de la carte que DXGI appelle `name` (même nom chez les deux, à la casse
+/// près ; sinon, l'un contient l'autre).
+fn vulkan_index(devices: &[String], name: &str) -> Option<usize> {
+    let name = name.trim().to_lowercase();
+    let lowered: Vec<String> = devices.iter().map(|d| d.to_lowercase()).collect();
+    lowered
+        .iter()
+        .position(|d| *d == name)
+        .or_else(|| lowered.iter().position(|d| !d.is_empty() && (d.contains(&name) || name.contains(d.as_str()))))
+}
+
 /// Appareil réellement utilisé, d'après le journal de whisper-server. whisper.cpp écrit
-/// « whisper_backend_init_gpu: using CUDA0 backend » quand il prend la carte, et
-/// « no GPU found » quand il retombe sur le processeur (DLL CUDA manquante, pilote trop ancien…).
+/// « whisper_backend_init_gpu: using CUDA0 backend » (ou `Vulkan1`…) quand il prend la carte, et
+/// « no GPU found » quand il retombe sur le processeur (DLL manquante, pilote trop ancien…).
 fn observed_device(log: &str) -> Device {
     if log.lines().any(|line| line.contains("whisper_backend_init_gpu: using ")) {
         Device::Gpu
@@ -306,8 +368,12 @@ pub struct LocalModelStatus {
     pub missing_bytes: u64,
     /// Mémoire nécessaire une fois chargé.
     pub memory_bytes: u64,
-    /// Appareil prévu sur ce PC (carte NVIDIA si le modèle y tient).
+    /// Appareil prévu sur ce PC.
     pub device: Device,
+    /// Build de whisper.cpp prévu (CUDA, Vulkan ou processeur).
+    pub backend: Backend,
+    /// Carte graphique prévue, telle que Windows la nomme ; `None` sur le processeur.
+    pub gpu_name: Option<String>,
     pub fit: Fit,
     /// Modèle conseillé pour ce PC.
     pub recommended: bool,
@@ -368,6 +434,8 @@ struct Inner {
     inference_client: Client,
     /// Détecté au premier besoin (Paramètres ou transcription), pas au lancement.
     hardware: OnceLock<HardwareProfile>,
+    /// Cartes vues par Vulkan, dans son ordre : lues une fois, au premier lancement du build Vulkan.
+    vulkan_devices: tokio::sync::OnceCell<Vec<String>>,
     server: Mutex<Option<RunningServer>>,
     /// Une seule transcription locale à la fois (un seul GPU).
     busy: Mutex<()>,
@@ -409,6 +477,7 @@ impl LocalWhisperService {
                 download_client,
                 inference_client,
                 hardware: OnceLock::new(),
+                vulkan_devices: tokio::sync::OnceCell::new(),
                 server: Mutex::new(None),
                 busy: Mutex::new(()),
                 installing: Mutex::new(()),
@@ -422,14 +491,55 @@ impl LocalWhisperService {
         self.inner.hardware.get_or_init(HardwareProfile::detect)
     }
 
-    /// Dossier d'un build de whisper.cpp (`bin` pour CUDA, `bin-cpu` pour le processeur).
+    /// Dossier d'un build de whisper.cpp (`bin` pour CUDA, `bin-vulkan`, `bin-cpu` pour le processeur).
     fn server_dir(&self, dir: &str) -> PathBuf {
         self.inner.root.join(dir)
     }
 
-    /// Appareil prévu pour un modèle sur ce PC.
-    fn device_for(&self, model: &LocalModel) -> Device {
-        self.hardware().place(model.memory_bytes).device
+    /// Carte (ou processeur) prévue pour un modèle sur ce PC.
+    fn placement_for(&self, model: &LocalModel) -> Placement {
+        self.hardware().place(model.memory_bytes)
+    }
+
+    /// Numéro chez Vulkan de la carte `gpu_name`. Les cartes sont lues en lançant une fois
+    /// `whisper-server --help` du build Vulkan (~2 s : il initialise Vulkan et les liste).
+    /// `None` si la carte n'est pas retrouvée : whisper.cpp prend alors la première.
+    async fn vulkan_device(&self, server_dir: &Path, gpu_name: &str) -> Option<usize> {
+        let devices = self
+            .inner
+            .vulkan_devices
+            .get_or_init(|| async {
+                let mut command = Command::new(server_dir.join(SERVER_EXE));
+                command.current_dir(server_dir).arg("--help").stdin(std::process::Stdio::null()).kill_on_drop(true);
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    command.creation_flags(CREATE_NO_WINDOW);
+                }
+                let devices = match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
+                    Ok(Ok(output)) => {
+                        let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+                        text.push_str(&String::from_utf8_lossy(&output.stdout));
+                        parse_vulkan_devices(&text)
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("[LocalWhisper] cartes Vulkan non lues : {e}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        log::warn!("[LocalWhisper] cartes Vulkan non lues : délai dépassé");
+                        Vec::new()
+                    }
+                };
+                log::info!("[LocalWhisper] cartes Vulkan : {devices:?}");
+                devices
+            })
+            .await;
+        let index = vulkan_index(devices, gpu_name);
+        if index.is_none() {
+            log::warn!("[LocalWhisper] carte « {gpu_name} » absente des cartes Vulkan {devices:?}");
+        }
+        index
     }
 
     fn models_dir(&self) -> PathBuf {
@@ -480,7 +590,7 @@ impl LocalWhisperService {
 
     /// Fichiers nécessaires pour un modèle donné sur ce PC, dans l'ordre de téléchargement.
     fn required_files(&self, model: &'static LocalModel) -> [&'static RemoteFile; 3] {
-        [server_for(self.device_for(model)), &VAD_MODEL, &model.file]
+        [server_for(self.placement_for(model).backend), &VAD_MODEL, &model.file]
     }
 
     /// Fichiers d'un modèle Whisper ou du composant de séparation des intervenants.
@@ -557,6 +667,8 @@ impl LocalWhisperService {
                     missing_bytes,
                     memory_bytes: model.memory_bytes,
                     device: placement.device,
+                    backend: placement.backend,
+                    gpu_name: placement.gpu.map(|index| hardware.gpus[index].name.clone()),
                     fit: placement.fit,
                     recommended: model.id == recommended,
                 }
@@ -818,14 +930,19 @@ impl LocalWhisperService {
         }
 
         let model = find_model(model_id)?;
-        let device = self.device_for(model);
-        let FileKind::ServerZip { dir, .. } = server_for(device).kind else {
+        let placement = self.placement_for(model);
+        let device = placement.device;
+        let FileKind::ServerZip { dir, .. } = server_for(placement.backend).kind else {
             unreachable!("server_for renvoie toujours un build du serveur")
         };
         // Chemins réels : dans le paquet du Store, whisper-server tourne hors du contexte du
         // paquet et ne voit pas les fichiers redirigés de `%LOCALAPPDATA%` (ni ses DLL, ni les
         // modèles) par le chemin qu'utilise l'app.
         let server_dir = real_path(&self.server_dir(dir));
+        let vulkan_device = match (placement.backend, placement.gpu) {
+            (Backend::Vulkan, Some(index)) => self.vulkan_device(&server_dir, &self.hardware().gpus[index].name).await,
+            _ => None,
+        };
         let port = free_port()?;
         let log_path = self.inner.root.join("whisper-server.log");
         let log = std::fs::File::create(&log_path)?;
@@ -836,7 +953,7 @@ impl LocalWhisperService {
             .arg("-m")
             .arg(real_path(&self.target_path(&model.file)))
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(compute_args(device, self.hardware()))
+            .args(compute_args(placement.backend, self.hardware(), vulkan_device))
             .args(["-l", "fr", "-fa", "-sns"])
             .arg("--vad")
             .arg("-vm")
@@ -862,7 +979,10 @@ impl LocalWhisperService {
             job::assign(handle);
         }
 
-        log::info!("[LocalWhisper] whisper-server lancé (port {port}, modèle {model_id}, {device:?})");
+        log::info!(
+            "[LocalWhisper] whisper-server lancé (port {port}, modèle {model_id}, {:?}, carte Vulkan {vulkan_device:?})",
+            placement.backend
+        );
 
         let expected_secs = self.expected_load_seconds(model);
         let started = Instant::now();
@@ -1533,7 +1653,7 @@ mod tests {
     #[test]
     fn catalog_is_consistent() {
         assert!(find_model(DEFAULT_MODEL_ID).is_ok());
-        for file in MODELS.iter().map(|m| &m.file).chain([&CUDA_SERVER, &CPU_SERVER, &VAD_MODEL]) {
+        for file in MODELS.iter().map(|m| &m.file).chain([&CUDA_SERVER, &VULKAN_SERVER, &CPU_SERVER, &VAD_MODEL]) {
             assert_eq!(file.sha256.len(), 64, "{}", file.label);
             assert!(file.url.starts_with("https://"), "{}", file.label);
         }
@@ -1543,14 +1663,20 @@ mod tests {
         for id in GPU_PREFERENCE {
             assert!(find_model(id).is_ok(), "{id}");
         }
-        // Les deux builds ne partagent ni dossier ni marqueur.
-        let (FileKind::ServerZip { dir: a, marker: m }, FileKind::ServerZip { dir: b, marker: n }) =
-            (CUDA_SERVER.kind, CPU_SERVER.kind)
-        else {
-            panic!("les builds du serveur doivent être des archives ServerZip")
-        };
-        assert_ne!(a, b);
-        assert_ne!(m, n);
+        // Les builds ne partagent ni dossier ni marqueur.
+        let builds: Vec<_> = [&CUDA_SERVER, &VULKAN_SERVER, &CPU_SERVER]
+            .iter()
+            .map(|file| match file.kind {
+                FileKind::ServerZip { dir, marker } => (dir, marker),
+                _ => panic!("les builds du serveur doivent être des archives ServerZip"),
+            })
+            .collect();
+        for (i, a) in builds.iter().enumerate() {
+            for b in &builds[i + 1..] {
+                assert_ne!(a.0, b.0);
+                assert_ne!(a.1, b.1);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ matériel
@@ -1565,20 +1691,77 @@ mod tests {
         assert_eq!(recommended_model(&profile(1_600_000_000, 16 * GB, 8)), "large-v3-turbo-q5");
     }
 
+    /// Profil sans aucune carte graphique (ni intégrée).
+    fn cpu_only(ram: u64, cores: usize) -> HardwareProfile {
+        HardwareProfile { gpus: Vec::new(), ..profile(0, ram, cores) }
+    }
+
     #[test]
     fn without_a_usable_card_the_recommendation_follows_the_cpu() {
-        assert_eq!(recommended_model(&profile(0, 32 * GB, 8)), "large-v3-turbo-q5");
-        assert_eq!(recommended_model(&profile(0, 8 * GB, 4)), "small");
-        let mut old_cpu = profile(0, 16 * GB, 8);
+        assert_eq!(recommended_model(&cpu_only(32 * GB, 8)), "large-v3-turbo-q5");
+        assert_eq!(recommended_model(&cpu_only(8 * GB, 4)), "small");
+        let mut old_cpu = cpu_only(16 * GB, 8);
         old_cpu.avx2 = false;
         assert_eq!(recommended_model(&old_cpu), "small");
     }
 
     #[test]
-    fn cpu_runs_force_no_gpu_and_use_every_physical_core() {
+    fn the_integrated_gpu_gets_turbo_q5_even_with_a_small_cpu() {
+        // GPU intégré seul (profil de test : Intel UHD, pas de NVIDIA).
+        assert_eq!(recommended_model(&profile(0, 8 * GB, 4)), "large-v3-turbo-q5");
+        let mut old_cpu = profile(0, 16 * GB, 8);
+        old_cpu.avx2 = false;
+        assert_eq!(recommended_model(&old_cpu), "large-v3-turbo-q5");
+    }
+
+    #[test]
+    fn a_dedicated_amd_card_gets_the_best_model_that_fits() {
+        let mut hw = profile(0, 32 * GB, 8);
+        hw.gpus.push(crate::services::hardware::GpuInfo::new(
+            "AMD Radeon RX 7600".into(),
+            crate::services::hardware::GpuVendor::Amd,
+            8 * GB,
+        ));
+        assert_eq!(recommended_model(&hw), "large-v3-turbo");
+    }
+
+    #[test]
+    fn compute_args_per_build() {
         let hw = profile(4 * GB, 32 * GB, 8);
-        assert_eq!(compute_args(Device::Gpu, &hw), ["-t", "4"]);
-        assert_eq!(compute_args(Device::Cpu, &hw), ["-t", "8", "-ng"]);
+        assert_eq!(compute_args(Backend::Cuda, &hw, None), ["-t", "4"]);
+        assert_eq!(compute_args(Backend::Vulkan, &hw, Some(1)), ["-t", "4", "-dev", "1"]);
+        assert_eq!(compute_args(Backend::Vulkan, &hw, None), ["-t", "4"]);
+        // Processeur : un thread par cœur physique, carte graphique interdite.
+        assert_eq!(compute_args(Backend::Cpu, &hw, None), ["-t", "8", "-ng"]);
+    }
+
+    /// Sortie réelle de `whisper-server --help` (build Vulkan) sur le poste de l'auteur.
+    const VULKAN_HELP: &str = "ggml_vulkan: Found 2 Vulkan devices:\n\
+        ggml_vulkan: 0 = Intel(R) UHD Graphics (Intel Corporation) | uma: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 1 | matrix cores: none\n\
+        ggml_vulkan: 1 = NVIDIA GeForce RTX 3050 Ti Laptop GPU (NVIDIA) | uma: 0 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: NV_coopmat2\n\
+        \n\
+        usage: whisper-server.exe [options]\n";
+
+    #[test]
+    fn vulkan_devices_are_read_from_the_server_output() {
+        let devices = parse_vulkan_devices(VULKAN_HELP);
+        assert_eq!(devices, ["Intel(R) UHD Graphics", "NVIDIA GeForce RTX 3050 Ti Laptop GPU"]);
+        // Nom de carte avec parenthèses, pilote AMD.
+        let amd = parse_vulkan_devices("ggml_vulkan: 0 = AMD Radeon(TM) Graphics (AMD proprietary driver) | uma: 1 | fp16: 1\n");
+        assert_eq!(amd, ["AMD Radeon(TM) Graphics"]);
+        assert!(parse_vulkan_devices("usage: whisper-server.exe").is_empty());
+    }
+
+    #[test]
+    fn the_dxgi_card_is_found_by_name_among_vulkan_devices() {
+        let devices = parse_vulkan_devices(VULKAN_HELP);
+        assert_eq!(vulkan_index(&devices, "NVIDIA GeForce RTX 3050 Ti Laptop GPU"), Some(1));
+        assert_eq!(vulkan_index(&devices, "intel(r) uhd graphics"), Some(0));
+        // Noms légèrement différents : l'un contient l'autre.
+        let amd = vec!["AMD Radeon RX 7600".to_string()];
+        assert_eq!(vulkan_index(&amd, "AMD Radeon RX 7600 Series"), Some(0));
+        assert_eq!(vulkan_index(&devices, "AMD Radeon RX 7600"), None);
+        assert_eq!(vulkan_index(&[], "Intel(R) UHD Graphics"), None);
     }
 
     #[test]
@@ -1588,6 +1771,7 @@ mod tests {
                     whisper_backend_init_gpu: using CUDA0 backend\n\
                     whisper_backend_init_gpu: no GPU found\n"; // le VAD tourne toujours sur processeur
         assert_eq!(observed_device(cuda), Device::Gpu);
+        assert_eq!(observed_device("whisper_backend_init_gpu: using Vulkan1 backend\n"), Device::Gpu);
 
         // Build CUDA 11.8 sans cuBLAS : ggml-cuda.dll ne se charge pas, retour silencieux au processeur.
         let fallback = "load_backend: loaded CPU backend from bin\\ggml-cpu-cascadelake.dll\n\
@@ -1605,8 +1789,58 @@ mod tests {
         let with_card = service_with(dir.0.clone(), profile(4 * GB, 32 * GB, 8));
         assert_eq!(with_card.required_files(model)[0].file_name, CUDA_SERVER.file_name);
 
-        let without_card = service_with(dir.0.clone(), profile(0, 32 * GB, 8));
+        let integrated_only = service_with(dir.0.clone(), profile(0, 32 * GB, 8));
+        assert_eq!(integrated_only.required_files(model)[0].file_name, VULKAN_SERVER.file_name);
+
+        let without_card = service_with(dir.0.clone(), cpu_only(32 * GB, 8));
         assert_eq!(without_card.required_files(model)[0].file_name, CPU_SERVER.file_name);
+    }
+
+    /// Essai réel du build Vulkan sur le GPU intégré, cartes NVIDIA masquées : téléchargement
+    /// depuis la release (taille et SHA-256 vérifiés), choix de la carte, transcription. Le
+    /// modèle large-v3-french doit être installé dans l'app (il est lié, pas copié). Lancement :
+    /// `MEETSCRIBE_TEST_WAV=<wav 16 kHz> cargo test vulkan_on_the_integrated_gpu -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "télécharge le build Vulkan et charge un vrai modèle"]
+    async fn vulkan_on_the_integrated_gpu() {
+        let wav = std::fs::read(std::env::var("MEETSCRIBE_TEST_WAV").expect("MEETSCRIBE_TEST_WAV")).unwrap();
+        let mut hw = HardwareProfile::detect();
+        hw.gpus.retain(|gpu| gpu.vendor != crate::services::hardware::GpuVendor::Nvidia);
+        let igpu = hw.gpus.iter().find(|gpu| gpu.integrated).expect("GPU intégré").name.clone();
+
+        let dir = TempDir::new();
+        let service = service_with(dir.0.clone(), hw);
+        let model = find_model("large-v3-french").unwrap();
+        let app_models = LocalWhisperService::new().models_dir();
+        std::fs::create_dir_all(service.models_dir()).unwrap();
+        for file in [&model.file, &VAD_MODEL] {
+            std::fs::hard_link(app_models.join(file.file_name), service.target_path(file)).unwrap();
+        }
+        assert_eq!(service.placement_for(model).backend, Backend::Vulkan);
+
+        service.install(model.id, Arc::new(AtomicBool::new(false)), |_| {}).await.unwrap();
+        assert!(service.is_model_installed(model.id));
+
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let port = service.ensure_running(model.id, &cancel, &mut |_: TranscriptionProgressEvent| {}).await.unwrap();
+        println!("modèle chargé en {:.1} s", started.elapsed().as_secs_f64());
+        let devices = service.inner.vulkan_devices.get().expect("cartes Vulkan lues");
+        println!("cartes Vulkan : {devices:?}");
+        let log = std::fs::read_to_string(dir.0.join("whisper-server.log")).unwrap();
+        let used = log.lines().find(|l| l.contains("whisper_backend_init_gpu: using ")).expect("carte utilisée");
+        println!("{used}");
+        let expected = vulkan_index(devices, &igpu).expect("iGPU parmi les cartes Vulkan");
+        assert!(used.contains(&format!("using Vulkan{expected} backend")), "{used}");
+
+        let started = Instant::now();
+        let result = service.infer(port, wav, "fr", None, &cancel).await.unwrap();
+        println!("transcrit en {:.1} s : {} segments", started.elapsed().as_secs_f64(), result.segments.len());
+        for segment in result.segments.iter().take(3) {
+            println!("  {}", segment.text.trim());
+        }
+        assert!(!result.segments.is_empty());
+        service.unload().await;
     }
 
     // ------------------------------------------------------------------ outils
@@ -1641,6 +1875,7 @@ mod tests {
                 download_client: Client::new(),
                 inference_client: Client::new(),
                 hardware: OnceLock::from(hardware),
+                vulkan_devices: tokio::sync::OnceCell::new(),
                 server: Mutex::new(None),
                 busy: Mutex::new(()),
                 installing: Mutex::new(()),
@@ -2047,18 +2282,34 @@ mod tests {
         let json = serde_json::to_value(&status).unwrap();
         assert!(json["models"][0]["missingBytes"].is_number());
         assert_eq!(json["models"][0]["device"], "gpu");
+        assert_eq!(json["models"][0]["backend"], "cuda");
+        assert_eq!(json["models"][0]["gpuName"], "NVIDIA GeForce RTX");
         assert_eq!(json["models"][0]["fit"], "ok");
         assert!(json["loadedDevice"].is_null());
         assert!(json["hardware"]["gpus"].is_array());
     }
 
     #[tokio::test]
-    async fn without_nvidia_every_model_needs_the_cpu_build() {
+    async fn without_nvidia_every_model_goes_on_the_integrated_gpu_with_vulkan() {
         let dir = TempDir::new();
         let service = service_with(dir.0.clone(), profile(0, 16 * GB, 8));
         let status = service.status().await;
         for listed in &status.models {
+            assert_eq!(listed.backend, Backend::Vulkan, "{}", listed.id);
+            assert_eq!(listed.gpu_name.as_deref(), Some("Intel(R) UHD Graphics"));
+            let model = find_model(&listed.id).unwrap();
+            assert_eq!(listed.missing_bytes, VULKAN_SERVER.size + VAD_MODEL.size + model.file.size);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_any_card_every_model_needs_the_cpu_build() {
+        let dir = TempDir::new();
+        let service = service_with(dir.0.clone(), cpu_only(16 * GB, 8));
+        let status = service.status().await;
+        for listed in &status.models {
             assert_eq!(listed.device, Device::Cpu, "{}", listed.id);
+            assert!(listed.gpu_name.is_none());
             let model = find_model(&listed.id).unwrap();
             assert_eq!(listed.missing_bytes, CPU_SERVER.size + VAD_MODEL.size + model.file.size);
         }
