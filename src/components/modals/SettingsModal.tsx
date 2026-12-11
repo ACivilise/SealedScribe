@@ -155,6 +155,7 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
   const [showDisclaimer, setShowDisclaimer] = useState(false);
   const localWhisper = useLocalWhisper();
   const [confirmDeleteModel, setConfirmDeleteModel] = useState(false);
+  const [customModelUrl, setCustomModelUrl] = useState('');
   const localePreference = useLocaleStore((state) => state.preference);
   const setLocalePreference = useLocaleStore((state) => state.setPreference);
   const [isSaving, setIsSaving] = useState(false);
@@ -415,6 +416,8 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
   const selectedModelId = preferences?.local_model ?? 'large-v3-turbo';
   const selectedModel = localWhisper.status?.models.find((m) => m.id === selectedModelId);
   const selectedModelText = LOCAL_MODEL_TEXT[selectedModelId];
+  const customModels = localWhisper.status?.models.filter((m) => m.custom) ?? [];
+  const selectedModelName = selectedModelText ? t(selectedModelText.label) : (selectedModel?.label ?? selectedModelId);
   const modelLoaded = localWhisper.status?.loadedModel === selectedModelId;
   /** Carte graphique prévue mais whisper.cpp est retombé sur le processeur (DLL, pilote…). */
   const gpuFallback = modelLoaded && selectedModel?.device === 'gpu' && localWhisper.status?.loadedDevice === 'cpu';
@@ -451,10 +454,26 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
   };
 
   const handleModelChange = (value: string) => {
-    if (value in LOCAL_MODEL_TEXT) {
+    if (value in LOCAL_MODEL_TEXT || customModels.some((m) => m.id === value)) {
       updateDraft({ local_model: value });
     }
   };
+
+  const handleAddCustomModel = async () => {
+    const id = await localWhisper.addCustom(customModelUrl);
+    if (id) {
+      setCustomModelUrl('');
+      updateDraft({ local_model: id });
+    }
+  };
+
+  // Modèle ajouté puis retiré (ou liste effacée) : retour au modèle par défaut.
+  const statusModels = localWhisper.status?.models;
+  useEffect(() => {
+    if (statusModels && !(selectedModelId in LOCAL_MODEL_TEXT) && !statusModels.some((m) => m.id === selectedModelId)) {
+      setPreferences((prev) => (prev ? { ...prev, local_model: 'large-v3-turbo' } : prev));
+    }
+  }, [statusModels, selectedModelId]);
 
   // Résumé : Azure, ou un modèle déjà installé dans un serveur local (Ollama, LM Studio…).
   const summaryEngine: SummaryEngine = preferences?.summary_engine ?? 'azure';
@@ -828,10 +847,20 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
                               </SelectItem>
                             );
                           })}
+                          {customModels.map((model) => (
+                            <SelectItem key={model.id} value={model.id}>
+                              {model.label}
+                            </SelectItem>
+                          ))}
                         </SelectContent>
                       </Select>
                       {selectedModelText && (
                         <p className="text-xs text-muted-foreground">{t(selectedModelText.help)}</p>
+                      )}
+                      {selectedModel?.custom && selectedModel.sourceUrl && (
+                        <p className="break-all text-xs text-muted-foreground">
+                          {t('settings.customModelSource', { url: selectedModel.sourceUrl })}
+                        </p>
                       )}
                       {hardwareText && <p className="text-xs text-muted-foreground">{hardwareText}</p>}
                     </div>
@@ -916,6 +945,42 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
                       </div>
                     ) : null}
 
+                    <div className="space-y-2">
+                      <Label htmlFor="settings-custom-model">{t('settings.customModelAdd')}</Label>
+                      <div className="flex gap-2">
+                        <Input
+                          id="settings-custom-model"
+                          type="url"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={customModelUrl}
+                          onChange={(event) => setCustomModelUrl(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' && customModelUrl.trim()) {
+                              event.preventDefault();
+                              void handleAddCustomModel();
+                            }
+                          }}
+                          placeholder="https://huggingface.co/…/ggml-model.bin"
+                          disabled={localWhisper.isAdding || localWhisper.isInstalling}
+                        />
+                        <Button
+                          variant="outline"
+                          onClick={() => void handleAddCustomModel()}
+                          disabled={!customModelUrl.trim() || localWhisper.isAdding || localWhisper.isInstalling}
+                        >
+                          {localWhisper.isAdding ? t('settings.customModelChecking') : t('settings.customModelAddButton')}
+                        </Button>
+                      </div>
+                      <p className="text-xs text-muted-foreground">{t('settings.customModelHelp')}</p>
+                      {localWhisper.addError && (
+                        <Alert variant="destructive" className="flex-row items-start gap-2" role="alert">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <AlertDescription>{localWhisper.addError}</AlertDescription>
+                        </Alert>
+                      )}
+                    </div>
+
                     {localWhisper.cancelled && localWhisper.actionId !== DIARIZATION_ID && (
                       <p role="status" className="text-sm text-muted-foreground">
                         {t('settings.downloadCancelled')}
@@ -992,8 +1057,8 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
                   <AlertDialogHeader>
                     <AlertDialogTitle>{t('settings.deleteModelTitle')}</AlertDialogTitle>
                     <AlertDialogDescription>
-                      {t('settings.deleteModelDescription', {
-                        model: selectedModelText ? t(selectedModelText.label) : selectedModelId,
+                      {t(selectedModel?.custom ? 'settings.deleteCustomModelDescription' : 'settings.deleteModelDescription', {
+                        model: selectedModelName,
                         size: selectedModel ? formatBytes(selectedModel.sizeBytes, intlLocale) : '',
                       })}
                     </AlertDialogDescription>

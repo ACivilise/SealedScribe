@@ -442,6 +442,12 @@ export const en = {
   'settings.deleteModel': 'Delete the model',
   'settings.deleteModelTitle': 'Delete this model?',
   'settings.deleteModelDescription': '{model} ({size}) will be removed from this PC. The Whisper program and your transcripts are kept, and you can download the model again later.',
+  'settings.deleteCustomModelDescription': 'The file of “{model}” ({size}) will be deleted from this PC and the model removed from the list. To get it back, add its link again.',
+  'settings.customModelAdd': 'Add a model from Hugging Face',
+  'settings.customModelAddButton': 'Add',
+  'settings.customModelChecking': 'Checking…',
+  'settings.customModelHelp': 'Link to a .bin file in ggml format (whisper.cpp) on huggingface.co. Models in Transformers (.safetensors) or faster-whisper format do not work. Its size and checksum are read before downloading, then verified; the link is pinned to the current version of the repository.',
+  'settings.customModelSource': 'Source: {url}',
   'settings.localActionFailed': 'The operation failed:',
   'settings.diarization': 'Remote speakers',
   'settings.diarizationHelp':

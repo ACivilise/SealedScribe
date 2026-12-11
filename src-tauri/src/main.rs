@@ -138,6 +138,7 @@ fn main() {
             commands::discard_transcription_checkpoints,
             commands::get_local_whisper_status,
             commands::install_local_whisper,
+            commands::add_custom_whisper_model,
             commands::unload_local_whisper,
             commands::delete_local_model,
             commands::get_transcription_segments,

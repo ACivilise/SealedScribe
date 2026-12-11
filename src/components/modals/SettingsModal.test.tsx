@@ -308,3 +308,74 @@ describe('SettingsModal — visite guidée', () => {
     expect(useOnboardingStore.getState().stepIndex).toBe(0);
   });
 });
+
+describe('SettingsModal — modèle ajouté depuis Hugging Face', () => {
+  const customModel = {
+    id: 'hf-be07e048e1e5',
+    label: 'ggerganov/whisper.cpp · ggml-tiny.bin',
+    installed: false,
+    sizeBytes: 77_691_713,
+    missingBytes: 77_691_713,
+    memoryBytes: 295_747_713,
+    device: 'gpu',
+    backend: 'cuda',
+    gpuName: 'NVIDIA GeForce RTX 3050 Ti Laptop GPU',
+    fit: 'ok',
+    recommended: false,
+    custom: true,
+    sourceUrl: 'https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin',
+  };
+
+  /** Backend dont la liste des modèles reçoit `customModel` une fois l'ajout accepté. */
+  function mockWithCustomModels(add: () => Promise<string>) {
+    let models: unknown[] = [];
+    mockBackend(prefs({ transcription_engine: 'local' }), async () => []);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'get_local_whisper_status') return { ...whisperStatus, models };
+      if (command === 'add_custom_whisper_model') {
+        const id = await add();
+        models = [customModel];
+        return id;
+      }
+      return base(command, args as never);
+    });
+  }
+
+  const addLink = async (url: string) => {
+    await userEvent.click(await screen.findByRole('tab', { name: 'Transcription' }));
+    await userEvent.type(await screen.findByLabelText('Add a model from Hugging Face'), url);
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }));
+  };
+
+  it('ajoute le modèle, le choisit et l’enregistre avec les préférences', async () => {
+    mockWithCustomModels(async () => customModel.id);
+    render(<SettingsModal onClose={vi.fn()} />);
+    await addLink(customModel.sourceUrl);
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('add_custom_whisper_model', { url: customModel.sourceUrl }));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Model' })).toHaveTextContent(customModel.label));
+    expect(screen.getByText(`Source: ${customModel.sourceUrl}`)).toBeInTheDocument();
+    expect(screen.getByLabelText('Add a model from Hugging Face')).toHaveValue('');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('save_preferences', {
+        preferences: expect.objectContaining({ local_model: customModel.id }),
+      })
+    );
+  });
+
+  it('affiche la raison d’un refus et garde le lien saisi', async () => {
+    const url = 'https://huggingface.co/openai/whisper-large-v3/resolve/main/model.safetensors';
+    mockWithCustomModels(async () => {
+      throw '« model.safetensors » n’est pas un fichier .bin';
+    });
+    render(<SettingsModal onClose={vi.fn()} />);
+    await addLink(url);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('n’est pas un fichier .bin');
+    expect(screen.getByLabelText('Add a model from Hugging Face')).toHaveValue(url);
+    expect(screen.getByRole('combobox', { name: 'Model' })).not.toHaveTextContent('model.safetensors');
+  });
+});

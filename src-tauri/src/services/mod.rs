@@ -13,6 +13,7 @@ pub mod local_diarization;
 pub mod speaker_clustering;
 pub mod speaker_embedding;
 pub mod hardware;
+pub mod hf_models;
 pub mod local_whisper;
 pub mod mistral;
 pub mod checkpoint;

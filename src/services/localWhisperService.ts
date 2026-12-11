@@ -57,6 +57,10 @@ export interface LocalModelStatus {
   fit: MemoryFit;
   /** Modèle conseillé pour ce PC. */
   recommended: boolean;
+  /** Ajouté depuis Hugging Face (`label` : « dépôt · fichier »). */
+  custom: boolean;
+  /** Lien Hugging Face collé à l'ajout. */
+  sourceUrl: string | null;
 }
 
 /** Composant optionnel (séparation des intervenants). */
@@ -138,6 +142,14 @@ export function getLocalWhisperStatus(): Promise<LocalWhisperStatus> {
 
 export function installLocalWhisper(model: string, jobId: string): Promise<void> {
   return invoke('install_local_whisper', { model, jobId });
+}
+
+/**
+ * Ajoute un modèle depuis le lien d'un fichier `.bin` ggml sur huggingface.co, sans le
+ * télécharger. Renvoie son identifiant (celui du modèle existant si le fichier est déjà listé).
+ */
+export function addCustomWhisperModel(url: string): Promise<string> {
+  return invoke('add_custom_whisper_model', { url });
 }
 
 export function unloadLocalWhisper(): Promise<void> {

@@ -14,6 +14,7 @@ use crate::models::{TranscriptionResult, TranscriptionSegment};
 use crate::services::audio_prep::{self, TARGET_RATE};
 use crate::services::checkpoint::{Checkpoint, ChunkResult};
 use crate::services::hardware::{Backend, Device, Fit, HardwareProfile, Placement};
+use crate::services::hf_models::{self, CustomModel};
 use crate::services::transcription::{TranscriptionProgressEvent, CANCELLED_MESSAGE, STOPPED_MESSAGE};
 use futures::StreamExt;
 use reqwest::Client;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
@@ -333,6 +334,28 @@ fn observed_device(log: &str) -> Device {
     }
 }
 
+/// Modèle ajouté depuis Hugging Face, sous la forme des modèles du catalogue. Les chaînes sont
+/// laissées en mémoire jusqu'à la fermeture de l'app (quelques centaines d'octets par modèle
+/// ajouté) : le reste du service manipule des `&'static LocalModel`.
+fn leak_custom(model: &CustomModel) -> &'static LocalModel {
+    fn leak(s: &str) -> &'static str {
+        Box::leak(s.to_owned().into_boxed_str())
+    }
+    Box::leak(Box::new(LocalModel {
+        id: leak(&model.id),
+        file: RemoteFile {
+            label: leak(&model.label),
+            file_name: leak(&model.file_name),
+            url: leak(&model.url),
+            size: model.size,
+            sha256: leak(&model.sha256),
+            kind: FileKind::Model,
+        },
+        memory_bytes: model.memory_bytes,
+    }))
+}
+
+/// Modèle du catalogue.
 fn find_model(id: &str) -> AppResult<&'static LocalModel> {
     MODELS
         .iter()
@@ -377,6 +400,10 @@ pub struct LocalModelStatus {
     pub fit: Fit,
     /// Modèle conseillé pour ce PC.
     pub recommended: bool,
+    /// Ajouté depuis Hugging Face.
+    pub custom: bool,
+    /// Lien Hugging Face collé à l'ajout.
+    pub source_url: Option<String>,
 }
 
 /// État d'un composant optionnel (séparation des intervenants).
@@ -436,6 +463,8 @@ struct Inner {
     hardware: OnceLock<HardwareProfile>,
     /// Cartes vues par Vulkan, dans son ordre : lues une fois, au premier lancement du build Vulkan.
     vulkan_devices: tokio::sync::OnceCell<Vec<String>>,
+    /// Modèles ajoutés depuis Hugging Face (`custom-models.json`), lus au premier besoin.
+    custom_models: StdMutex<Option<Vec<(CustomModel, &'static LocalModel)>>>,
     server: Mutex<Option<RunningServer>>,
     /// Une seule transcription locale à la fois (un seul GPU).
     busy: Mutex<()>,
@@ -478,6 +507,7 @@ impl LocalWhisperService {
                 inference_client,
                 hardware: OnceLock::new(),
                 vulkan_devices: tokio::sync::OnceCell::new(),
+                custom_models: StdMutex::new(None),
                 server: Mutex::new(None),
                 busy: Mutex::new(()),
                 installing: Mutex::new(()),
@@ -546,6 +576,63 @@ impl LocalWhisperService {
         self.inner.root.join("models")
     }
 
+    fn custom_models_path(&self) -> PathBuf {
+        self.inner.root.join("custom-models.json")
+    }
+
+    /// Accès à la liste des modèles ajoutés, lue sur le disque au premier appel.
+    fn with_custom_models<T>(&self, f: impl FnOnce(&mut Vec<(CustomModel, &'static LocalModel)>) -> T) -> T {
+        let mut guard = self.inner.custom_models.lock().unwrap_or_else(|e| e.into_inner());
+        let models = guard.get_or_insert_with(|| {
+            hf_models::load(&self.custom_models_path()).iter().map(|m| (m.clone(), leak_custom(m))).collect()
+        });
+        f(models)
+    }
+
+    /// Modèle du catalogue ou ajouté depuis Hugging Face.
+    fn model(&self, id: &str) -> AppResult<&'static LocalModel> {
+        find_model(id).or_else(|e| {
+            self.with_custom_models(|models| models.iter().find(|(m, _)| m.id == id).map(|(_, local)| *local))
+                .ok_or(e)
+        })
+    }
+
+    /// Ajoute un modèle depuis un lien Hugging Face (`.bin` ggml), sans le télécharger : le
+    /// téléchargement se fait ensuite comme pour les modèles du catalogue. Renvoie son
+    /// identifiant ; un fichier déjà présent dans la liste (même SHA-256) n'est pas ajouté deux fois.
+    pub async fn add_custom_model(&self, url: &str) -> AppResult<String> {
+        let model = hf_models::fetch(url).await?;
+        if let Some(builtin) = MODELS.iter().find(|m| m.file.sha256 == model.sha256) {
+            return Ok(builtin.id.to_string());
+        }
+        self.with_custom_models(|models| {
+            if let Some((existing, _)) = models.iter().find(|(m, _)| m.id == model.id) {
+                return Ok(existing.id.clone());
+            }
+            let mut saved: Vec<CustomModel> = models.iter().map(|(m, _)| m.clone()).collect();
+            saved.push(model.clone());
+            hf_models::save(&self.custom_models_path(), &saved)?;
+            log::info!("[LocalWhisper] modèle ajouté : {} ({})", model.label, model.url);
+            let id = model.id.clone();
+            let local = leak_custom(&model);
+            models.push((model, local));
+            Ok(id)
+        })
+    }
+
+    /// Retire un modèle ajouté de la liste (son fichier est supprimé par `delete_model`).
+    fn forget_custom_model(&self, id: &str) -> AppResult<()> {
+        self.with_custom_models(|models| {
+            let before = models.len();
+            models.retain(|(m, _)| m.id != id);
+            if models.len() == before {
+                return Ok(());
+            }
+            let saved: Vec<CustomModel> = models.iter().map(|(m, _)| m.clone()).collect();
+            hf_models::save(&self.custom_models_path(), &saved)
+        })
+    }
+
     /// Fichier où l'on mémorise la durée du dernier chargement d'un modèle.
     fn load_time_path(&self, model_id: &str) -> PathBuf {
         self.models_dir().join(format!("{model_id}.load-seconds"))
@@ -598,7 +685,7 @@ impl LocalWhisperService {
         if id == DIARIZATION_ID {
             return Ok(DIARIZATION_FILES.to_vec());
         }
-        Ok(self.required_files(find_model(id)?).to_vec())
+        Ok(self.required_files(self.model(id)?).to_vec())
     }
 
     /// Outil de séparation des intervenants, s'il est installé.
@@ -637,7 +724,7 @@ impl LocalWhisperService {
     }
 
     pub fn is_model_installed(&self, model_id: &str) -> bool {
-        find_model(model_id)
+        self.model(model_id)
             .map(|m| self.required_files(m).iter().all(|f| self.is_present(f)))
             .unwrap_or(false)
     }
@@ -649,9 +736,12 @@ impl LocalWhisperService {
         };
         let hardware = self.hardware();
         let recommended = recommended_model(hardware);
+        let custom: Vec<(CustomModel, &'static LocalModel)> = self.with_custom_models(|models| models.clone());
         let models = MODELS
             .iter()
-            .map(|model| {
+            .map(|model| (model, None))
+            .chain(custom.iter().map(|(entry, model)| (*model, Some(entry))))
+            .map(|(model, custom)| {
                 let missing_bytes = self
                     .required_files(model)
                     .iter()
@@ -671,6 +761,8 @@ impl LocalWhisperService {
                     gpu_name: placement.gpu.map(|index| hardware.gpus[index].name.clone()),
                     fit: placement.fit,
                     recommended: model.id == recommended,
+                    custom: custom.is_some(),
+                    source_url: custom.map(|entry| entry.source_url.clone()),
                 }
             })
             .collect();
@@ -872,7 +964,8 @@ impl LocalWhisperService {
     }
 
     /// Supprime un modèle téléchargé (le programme et le VAD sont conservés), ou tout le
-    /// composant de séparation des intervenants (`DIARIZATION_ID`).
+    /// composant de séparation des intervenants (`DIARIZATION_ID`). Un modèle ajouté depuis
+    /// Hugging Face est aussi retiré de la liste.
     pub async fn delete_model(&self, model_id: &str) -> AppResult<()> {
         if model_id == DIARIZATION_ID {
             let dir = self.diarization_dir();
@@ -891,7 +984,7 @@ impl LocalWhisperService {
             }
             return Ok(());
         }
-        let model = find_model(model_id)?;
+        let model = self.model(model_id)?;
         let is_loaded = self.inner.server.lock().await.as_ref().map(|s| s.model_id == model_id).unwrap_or(false);
         if is_loaded {
             if self.inner.busy.try_lock().is_err() {
@@ -904,6 +997,9 @@ impl LocalWhisperService {
             if p.exists() {
                 tokio::fs::remove_file(&p).await?;
             }
+        }
+        if find_model(model_id).is_err() {
+            self.forget_custom_model(model_id)?;
         }
         Ok(())
     }
@@ -929,7 +1025,7 @@ impl LocalWhisperService {
             stop_server(old).await;
         }
 
-        let model = find_model(model_id)?;
+        let model = self.model(model_id)?;
         let placement = self.placement_for(model);
         let device = placement.device;
         let FileKind::ServerZip { dir, .. } = server_for(placement.backend).kind else {
@@ -1843,6 +1939,90 @@ mod tests {
         service.unload().await;
     }
 
+    // ------------------------------------------------------------------ modèles Hugging Face
+
+    fn custom_entry(id: &str) -> CustomModel {
+        CustomModel {
+            id: id.to_string(),
+            label: "org/repo · ggml-model.bin".into(),
+            url: "https://huggingface.co/org/repo/resolve/c0ffee/ggml-model.bin".into(),
+            source_url: "https://huggingface.co/org/repo/blob/main/ggml-model.bin".into(),
+            file_name: format!("{id}-ggml-model.bin"),
+            size: 7,
+            sha256: "b".repeat(64),
+            memory_bytes: 600 * MB,
+        }
+    }
+
+    #[tokio::test]
+    async fn added_models_are_listed_installed_and_deleted_like_the_others() {
+        let dir = TempDir::new();
+        hf_models::save(&dir.0.join("custom-models.json"), &[custom_entry("hf-bbbbbbbbbbbb")]).unwrap();
+        let service = service_in(dir.0.clone());
+
+        let status = service.status().await;
+        assert_eq!(status.models.len(), MODELS.len() + 1);
+        let listed = status.models.last().unwrap();
+        assert_eq!((listed.id.as_str(), listed.custom), ("hf-bbbbbbbbbbbb", true));
+        assert_eq!(listed.label, "org/repo · ggml-model.bin");
+        assert_eq!(listed.source_url.as_deref(), Some("https://huggingface.co/org/repo/blob/main/ggml-model.bin"));
+        assert_eq!(listed.memory_bytes, 600 * MB);
+        assert!(!status.models[0].custom && status.models[0].source_url.is_none());
+
+        // Installé quand le programme, le VAD et le fichier (à la bonne taille) sont là.
+        let model = service.model("hf-bbbbbbbbbbbb").unwrap();
+        assert_eq!(service.required_files(model)[2].url, "https://huggingface.co/org/repo/resolve/c0ffee/ggml-model.bin");
+        let FileKind::ServerZip { dir: bin, marker } = CUDA_SERVER.kind else { unreachable!() };
+        std::fs::create_dir_all(service.server_dir(bin)).unwrap();
+        std::fs::write(service.server_dir(bin).join(SERVER_EXE), b"exe").unwrap();
+        std::fs::write(service.server_dir(bin).join(marker), b"ok").unwrap();
+        std::fs::create_dir_all(service.models_dir()).unwrap();
+        std::fs::write(service.target_path(&VAD_MODEL), vec![0u8; VAD_MODEL.size as usize]).unwrap();
+        std::fs::write(service.target_path(&model.file), b"7 octet").unwrap();
+        assert!(service.is_model_installed("hf-bbbbbbbbbbbb"));
+
+        // Supprimé : fichier effacé et modèle retiré de la liste, aussi sur le disque.
+        service.delete_model("hf-bbbbbbbbbbbb").await.unwrap();
+        assert!(!service.target_path(&model.file).exists());
+        assert!(service.model("hf-bbbbbbbbbbbb").is_err());
+        assert!(hf_models::load(&dir.0.join("custom-models.json")).is_empty());
+        assert_eq!(service.status().await.models.len(), MODELS.len());
+        // Les modèles du catalogue ne sont jamais retirés.
+        service.delete_model(DEFAULT_MODEL_ID).await.unwrap();
+        assert!(service.model(DEFAULT_MODEL_ID).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_model_is_still_refused() {
+        let dir = TempDir::new();
+        let service = service_in(dir.0.clone());
+        assert!(service.model("hf-inconnu").is_err());
+        assert!(!service.is_model_installed("hf-inconnu"));
+    }
+
+    /// Ajout réel depuis Hugging Face (sans téléchargement du modèle) :
+    /// `cargo test adds_a_real_hugging_face_model -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "accès réseau à huggingface.co"]
+    async fn adds_a_real_hugging_face_model() {
+        let dir = TempDir::new();
+        // Sans carte : le build processeur (8 Mo) plutôt que CUDA (670 Mo).
+        let service = service_with(dir.0.clone(), cpu_only(16 * GB, 8));
+        // Fichier déjà au catalogue : c'est le modèle du catalogue qui est renvoyé.
+        let french = "https://huggingface.co/bofenghuang/whisper-large-v3-french/blob/main/ggml-model-q5_0.bin";
+        assert_eq!(service.add_custom_model(french).await.unwrap(), "large-v3-french");
+        let tiny = "https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin";
+        let id = service.add_custom_model(tiny).await.unwrap();
+        assert_eq!(service.add_custom_model(tiny).await.unwrap(), id, "pas de doublon");
+        let listed = service.status().await.models.into_iter().find(|m| m.id == id).unwrap();
+        println!("{listed:#?}");
+        assert!(listed.custom && !listed.installed);
+
+        // Téléchargement par le lien figé au commit, taille et SHA-256 vérifiés.
+        service.install(&id, Arc::new(AtomicBool::new(false)), |_| {}).await.unwrap();
+        assert!(service.is_model_installed(&id));
+    }
+
     // ------------------------------------------------------------------ outils
 
     /// Dossier temporaire unique, supprimé à la fin du test.
@@ -1876,6 +2056,7 @@ mod tests {
                 inference_client: Client::new(),
                 hardware: OnceLock::from(hardware),
                 vulkan_devices: tokio::sync::OnceCell::new(),
+                custom_models: StdMutex::new(None),
                 server: Mutex::new(None),
                 busy: Mutex::new(()),
                 installing: Mutex::new(()),

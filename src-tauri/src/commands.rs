@@ -617,6 +617,20 @@ pub async fn install_local_whisper(
     finish_job(&app_handle, &jobs, &job_id, &flags, outcome)
 }
 
+/// Ajoute un modèle depuis un lien Hugging Face (fichier `.bin` ggml), sans le télécharger.
+/// Renvoie son identifiant (celui du modèle existant si le fichier est déjà dans la liste).
+#[tauri::command]
+pub async fn add_custom_whisper_model(
+    url: String,
+    local_whisper: State<'_, LocalWhisperService>,
+) -> TauriResult<String> {
+    local_whisper.add_custom_model(&url).await.map_err(|e| match e {
+        // Message destiné à l'utilisateur, sans le préfixe technique.
+        crate::error::AppError::Validation(message) => to_tauri_error(message),
+        other => to_tauri_error(other.to_string()),
+    })
+}
+
 /// Arrête le serveur whisper et libère la mémoire graphique.
 #[tauri::command]
 pub async fn unload_local_whisper(local_whisper: State<'_, LocalWhisperService>) -> TauriResult<()> {

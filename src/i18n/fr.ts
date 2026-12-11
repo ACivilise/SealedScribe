@@ -445,6 +445,12 @@ export const fr: Record<MessageKey, string> = {
   'settings.deleteModel': 'Supprimer le modèle',
   'settings.deleteModelTitle': 'Supprimer ce modèle ?',
   'settings.deleteModelDescription': '{model} ({size}) sera supprimé de ce PC. Le programme Whisper et vos transcriptions sont conservés, et vous pourrez retélécharger le modèle plus tard.',
+  'settings.deleteCustomModelDescription': 'Le fichier de « {model} » ({size}) sera supprimé de ce PC et le modèle retiré de la liste. Pour le retrouver, ajoutez de nouveau son lien.',
+  'settings.customModelAdd': 'Ajouter un modèle depuis Hugging Face',
+  'settings.customModelAddButton': 'Ajouter',
+  'settings.customModelChecking': 'Vérification…',
+  'settings.customModelHelp': 'Lien d’un fichier .bin au format ggml (whisper.cpp) sur huggingface.co. Les modèles au format Transformers (.safetensors) ou faster-whisper ne fonctionnent pas. Sa taille et son empreinte sont lues avant le téléchargement, puis vérifiées ; le lien est figé à la version actuelle du dépôt.',
+  'settings.customModelSource': 'Source : {url}',
   'settings.diarization': 'Intervenants distants',
   'settings.diarizationHelp':
     'Distingue les participants distants par leur voix dans les enregistrements « micro + son du PC ». Calcul local sur le processeur, quel que soit le moteur de transcription.',

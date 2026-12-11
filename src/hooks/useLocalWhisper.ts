@@ -5,6 +5,7 @@ import {
   INSTALL_PROGRESS_EVENT,
   InstallProgressEvent,
   LocalWhisperStatus,
+  addCustomWhisperModel,
   cancelInstall,
   deleteLocalModel,
   getLocalWhisperStatus,
@@ -28,6 +29,9 @@ export function useLocalWhisper() {
   /** Modèle ou composant visé par la dernière action : chaque section n'affiche que ses erreurs. */
   const [actionId, setActionId] = useState<string | null>(null);
   const jobIdRef = useRef<string | null>(null);
+  const [isAdding, setIsAdding] = useState(false);
+  /** Refus du dernier ajout depuis Hugging Face (lien invalide, pas un modèle ggml…). */
+  const [addError, setAddError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -99,6 +103,25 @@ export function useLocalWhisper() {
     [refresh]
   );
 
+  /** Ajoute un modèle depuis un lien Hugging Face ; renvoie son identifiant, `null` si refusé. */
+  const addCustom = useCallback(
+    async (url: string): Promise<string | null> => {
+      setIsAdding(true);
+      setAddError(null);
+      try {
+        const id = await addCustomWhisperModel(url);
+        await refresh();
+        return id;
+      } catch (err) {
+        setAddError(typeof err === 'string' ? err : err instanceof Error ? err.message : String(err));
+        return null;
+      } finally {
+        setIsAdding(false);
+      }
+    },
+    [refresh]
+  );
+
   const unload = useCallback(() => runAction(unloadLocalWhisper), [runAction]);
   const remove = useCallback((model: string) => runAction(() => deleteLocalModel(model), model), [runAction]);
 
@@ -116,6 +139,9 @@ export function useLocalWhisper() {
     cancel,
     unload,
     remove,
+    isAdding,
+    addError,
+    addCustom,
   };
 }
 
