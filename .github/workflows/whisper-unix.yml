@@ -47,7 +47,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             zip: whisper-linux-x64
-          - os: macos-14
+          - os: macos-15
             zip: whisper-macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -77,6 +77,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          # Le SDK donne les en-têtes et glslc ; le chargeur libvulkan vient du système.
+          sudo apt-get update -qq && sudo apt-get install -y -qq libvulkan-dev > /dev/null
           curl -fsSL -o "$RUNNER_TEMP/vulkansdk.tar.xz" \
             "https://sdk.lunarg.com/sdk/download/$VULKAN_VERSION/linux/vulkansdk-linux-x86_64-$VULKAN_VERSION.tar.xz"
           mkdir -p "$RUNNER_TEMP/vulkansdk"
