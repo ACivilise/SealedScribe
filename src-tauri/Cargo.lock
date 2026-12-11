@@ -2760,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "meetscribe"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "bzip2",

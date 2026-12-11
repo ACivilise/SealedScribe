@@ -7,6 +7,18 @@ src/lib/releaseNotes.test.ts fait échouer les tests s'il dérive ou si la derni
 pas à package.json, src-tauri/tauri.conf.json et src-tauri/Cargo.toml.
 -->
 
+## 0.7.0 — 2026-12-11 — Linux, macOS et toutes les cartes graphiques
+
+### Nouveautés
+- **SealedScribe sous Linux et macOS.** L’app s’installe aussi sous Linux (AppImage ou paquet
+  `.deb`) et sur les Mac à puce Apple (`.dmg`), avec l’enregistrement du micro et du son du PC,
+  la transcription locale et la séparation des intervenants.
+- **Cartes graphiques AMD et Intel.** La transcription locale utilise aussi les cartes AMD et Intel,
+  dédiées ou intégrées, et la puce graphique des Mac : elle n’est plus réservée aux cartes NVIDIA.
+- **Modèles depuis Hugging Face.** Dans les Paramètres, « Ajouter un modèle depuis Hugging Face »
+  installe un modèle Whisper au format ggml à partir de son lien ; sa taille et son empreinte
+  sont vérifiées au téléchargement.
+
 ## 0.6.4 — 2026-12-07 — Version Microsoft Store
 
 ### Corrections
