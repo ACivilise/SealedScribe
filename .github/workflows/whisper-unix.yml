@@ -1,0 +1,207 @@
+# Builds Linux et macOS de whisper.cpp pour la transcription locale de SealedScribe.
+#
+# whisper.cpp ne publie pas de `whisper-server` utilisable pour ces systèmes (seulement des
+# binaires Ubuntu liés à leur machine de build, et un xcframework pour macOS) : on le compile ici
+# depuis le tag officiel.
+# - Linux x64 : bibliothèques partagées à côté du programme (RPATH `$ORIGIN`), variantes CPU
+#   choisies au lancement et Vulkan chargé seulement s'il est disponible (GGML_BACKEND_DL) : le
+#   même build sert aux cartes NVIDIA, AMD et Intel, et au processeur. Compilé sur Ubuntu 22.04
+#   (glibc 2.35) pour tourner sur les distributions d'au moins cet âge.
+# - macOS arm64 (puces Apple) : un seul programme, Metal compris (shaders embarqués).
+#
+# Lancement manuel uniquement (Actions > whisper.cpp Linux et macOS > Run workflow) :
+# - sans « publish » : les zips restent dans les artefacts du run ;
+# - avec « publish » : GitHub Release `whisper-unix-vX.Y.Z`, jamais marquée « latest » et dont le
+#   tag ne commence pas par « v » (voir whisper-vulkan.yml). Taille et SHA-256 des zips sont à
+#   reporter dans `LINUX_SERVER` et `MACOS_SERVER` (src-tauri/src/services/local_whisper.rs).
+# Une attestation de provenance GitHub relie chaque zip à ce run : `gh attestation verify <zip> -R ACivilise/SealedScribe`.
+
+name: whisper.cpp Linux et macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_version:
+        description: Version de whisper.cpp (sans le « v »), la même que les builds Windows de l'app
+        required: true
+        default: 1.9.2
+      publish:
+        description: Publier les zips dans une GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # publication de la release
+  id-token: write # attestation de provenance
+  attestations: write
+
+concurrency:
+  group: whisper-unix-${{ inputs.whisper_version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            zip: whisper-linux-x64
+          - os: macos-14
+            zip: whisper-macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      WHISPER_VERSION: ${{ inputs.whisper_version }}
+      VULKAN_VERSION: 1.4.357.0
+      ZIP: ${{ matrix.zip }}-${{ inputs.whisper_version }}.zip
+
+    steps:
+      - name: Vérifier la version demandée
+        shell: bash
+        run: |
+          if ! [[ "$WHISPER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version invalide : $WHISPER_VERSION (attendu : X.Y.Z)"
+            exit 1
+          fi
+
+      - name: Récupérer whisper.cpp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: v${{ inputs.whisper_version }}
+          path: whisper.cpp
+          persist-credentials: false
+
+      - name: Installer le SDK Vulkan (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/vulkansdk.tar.xz" \
+            "https://sdk.lunarg.com/sdk/download/$VULKAN_VERSION/linux/vulkansdk-linux-x86_64-$VULKAN_VERSION.tar.xz"
+          mkdir -p "$RUNNER_TEMP/vulkansdk"
+          tar -xJf "$RUNNER_TEMP/vulkansdk.tar.xz" -C "$RUNNER_TEMP/vulkansdk"
+          SDK="$RUNNER_TEMP/vulkansdk/$VULKAN_VERSION/x86_64"
+          echo "VULKAN_SDK=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$SDK/lib" >> "$GITHUB_ENV"
+
+      - name: Configurer (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: >
+          cmake -S whisper.cpp -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_SHARED_LIBS=ON
+          -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON
+          -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build/bin"
+          -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build/bin"
+          -DCMAKE_BUILD_RPATH='$ORIGIN'
+          -DGGML_NATIVE=OFF
+          -DGGML_BACKEND_DL=ON
+          -DGGML_CPU_ALL_VARIANTS=ON
+          -DGGML_VULKAN=ON
+          -DWHISPER_SDL2=OFF
+          -DWHISPER_BUILD_TESTS=OFF
+
+      - name: Configurer (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: >
+          cmake -S whisper.cpp -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+          -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build/bin"
+          -DBUILD_SHARED_LIBS=OFF
+          -DGGML_METAL=ON
+          -DGGML_METAL_EMBED_LIBRARY=ON
+          -DWHISPER_SDL2=OFF
+          -DWHISPER_BUILD_TESTS=OFF
+
+      - name: Compiler
+        shell: bash
+        run: cmake --build build --config Release --parallel --target whisper-server
+
+      - name: Fabriquer le zip
+        id: zip
+        shell: bash
+        run: |
+          mkdir pack
+          cp build/bin/whisper-server pack/
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp build/bin/*.so pack/
+            test -f pack/libggml-vulkan.so
+            readelf -d pack/whisper-server | grep -E 'RPATH|RUNPATH'
+            # Sans Vulkan sur la machine de build : whisper-server doit démarrer quand même (CPU).
+            env -u LD_LIBRARY_PATH pack/whisper-server --help > /dev/null
+          else
+            otool -L pack/whisper-server
+            pack/whisper-server --help > /dev/null
+          fi
+          ls -la pack
+          cp whisper.cpp/LICENSE pack/LICENSE-whisper.cpp.txt
+          COMMIT=$(git -C whisper.cpp rev-parse HEAD)
+          printf 'whisper.cpp v%s (commit %s), %s\nBuild : %s/%s/actions/runs/%s\n' \
+            "$WHISPER_VERSION" "$COMMIT" "$RUNNER_OS $(uname -m)" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > pack/BUILD.txt
+          (cd pack && zip -q -X "../$ZIP" ./*)
+          if [ "$RUNNER_OS" = Linux ]; then SIZE=$(stat -c %s "$ZIP"); SHA=$(sha256sum "$ZIP" | cut -d' ' -f1);
+          else SIZE=$(stat -f %z "$ZIP"); SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1); fi
+          echo "$SHA  $ZIP" > "$ZIP.sha256"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $ZIP"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| whisper.cpp | v$WHISPER_VERSION (\`$COMMIT\`) |"
+            echo "| Taille | $SIZE octets |"
+            echo "| SHA-256 | \`$SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat pack/BUILD.txt
+          echo "size=$SIZE sha256=$SHA"
+
+      - name: Attester la provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.ZIP }}
+
+      - name: Garder le zip dans les artefacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ZIP }}
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    env:
+      WHISPER_VERSION: ${{ inputs.whisper_version }}
+    steps:
+      - name: Récupérer les zips
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publier la release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="whisper-unix-v$WHISPER_VERSION"
+          NOTES="Builds Linux x64 et macOS arm64 de whisper.cpp v$WHISPER_VERSION, compilés depuis le code officiel par ce dépôt, pour la transcription locale de SealedScribe. Ce n'est pas une version de SealedScribe.
+
+          Provenance : \`gh attestation verify <zip> -R $GITHUB_REPOSITORY\`
+          Build : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::La release $TAG existe déjà : supprimez-la d'abord pour la refaire."
+            exit 1
+          fi
+          gh release create "$TAG" dist/*.zip dist/*.zip.sha256 -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest=false \
+            --title "whisper.cpp v$WHISPER_VERSION (Linux, macOS)" --notes "$NOTES"
